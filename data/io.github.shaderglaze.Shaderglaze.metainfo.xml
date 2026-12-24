@@ -24,6 +24,11 @@
   <launchable type="desktop-id">io.github.shaderglaze.Shaderglaze.desktop</launchable>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.1.1" date="2026-12-24">
+      <description>
+        <p>Shaders of the libretro collection that did not load now do, and those that lack a texture say which one.</p>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-12-24"/>
   </releases>
 </component>
