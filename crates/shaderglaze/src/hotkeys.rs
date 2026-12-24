@@ -2,12 +2,15 @@
 //! desktop portal. The desktop asks the user before granting them.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
-use ashpd::WindowIdentifier;
 use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut};
+use ashpd::{AppID, WindowIdentifier, zbus};
 use futures_util::StreamExt as _;
 use tokio::sync::Notify;
+
+use crate::{APP_ID, appimage};
 
 /// Action name, description and suggested keys.
 const SHORTCUTS: [(&str, &str, &str); 6] = [
@@ -57,11 +60,40 @@ pub fn register(
     (Hotkeys(stop), receiver)
 }
 
+/// Opens a connection on which the desktop knows whose shortcuts these are.
+///
+/// It could only guess that for applications that it has started itself. It has
+/// to be told before anything else, which is why this is a separate connection.
+async fn introduce() -> Result<zbus::Connection> {
+    let mut attempts = 1;
+    if appimage::is_active() {
+        match appimage::add_to_menu() {
+            // The desktop takes a moment to notice.
+            Ok(true) => attempts = 10,
+            Ok(false) => {}
+            Err(error) => tracing::warn!("could not add Shaderglaze to the menu: {error:#}"),
+        }
+    }
+    let connection = zbus::Connection::session().await?;
+    for attempt in 1..=attempts {
+        let id = AppID::try_from(APP_ID)?;
+        match ashpd::register_host_app_with_connection(connection.clone(), id).await {
+            Ok(()) => break,
+            Err(error) => tracing::debug!("the desktop does not know this application: {error}"),
+        }
+        if attempt < attempts {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+    Ok(connection)
+}
+
 async fn listen(
     sender: &async_channel::Sender<Result<&'static str, String>>,
     parent: Option<String>,
 ) -> Result<()> {
-    let portal = GlobalShortcuts::new()
+    let connection = introduce().await?;
+    let portal = GlobalShortcuts::with_connection(connection)
         .await
         .context("this desktop has no global shortcuts")?;
     let session = portal.create_session(Default::default()).await?;

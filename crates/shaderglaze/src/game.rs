@@ -11,8 +11,15 @@ use gtk::{gio, glib};
 use gtk::{gio::prelude::*, glib::KeyFileFlags};
 use serde::{Deserialize, Serialize};
 
+use crate::appimage;
+
 const GAMESCOPE: &str = "gamescope";
 const ENTRY: &str = "Desktop Entry";
+
+/// Gives gamescope's windows a name that stays the same, so that the desktop
+/// can remember that one may be captured. `make install` puts it into place.
+const NAME_FILE: &str = "io.github.shaderglaze.Gamescope.desktop";
+const NAME_ENTRY: &str = include_str!("../../../data/io.github.shaderglaze.Gamescope.desktop");
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Game {
@@ -71,6 +78,12 @@ impl Game {
         if let Some(folder) = self.folder.as_ref().filter(|f| f.is_dir()) {
             command.current_dir(folder);
         }
+        appimage::leave(&mut command);
+        if appimage::is_active()
+            && let Err(error) = name_windows(&glib::user_data_dir())
+        {
+            tracing::warn!("the desktop will ask for this game every time: {error:#}");
+        }
         tracing::info!(?command, "starting a game");
         let mut child = command.spawn().context("Could not start gamescope")?;
         let process = child.id();
@@ -83,6 +96,18 @@ impl Game {
             })?;
         Ok(process)
     }
+}
+
+/// Adds the entry for gamescope, unless there is one already.
+fn name_windows(data: &Path) -> Result<()> {
+    let file = Path::new("applications").join(NAME_FILE);
+    let known = glib::KeyFile::new().load_from_data_dirs(&file, KeyFileFlags::NONE);
+    if known.is_ok() {
+        return Ok(());
+    }
+    let path = data.join(file);
+    std::fs::create_dir_all(path.parent().expect("it is in a folder"))?;
+    std::fs::write(&path, NAME_ENTRY).with_context(|| format!("could not write {}", path.display()))
 }
 
 /// Finds a program the way a shell would.

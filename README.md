@@ -12,6 +12,31 @@ Vulkan, and the interface is GTK 4 with libadwaita.
 
 ![Shaderglaze showing its test pattern through the Glaze CRT shader](data/screenshot.png)
 
+## Installing
+
+Download the AppImage from the
+[latest release](https://github.com/protosevn/Shaderglaze/releases/latest), make
+it executable, and open it:
+
+```sh
+chmod +x Shaderglaze-*.AppImage
+./Shaderglaze-*.AppImage
+```
+
+It is for 64-bit PCs with a graphics driver that supports Vulkan 1.3, and needs a
+system from 2024 or newer, such as Ubuntu 24.04, Debian 13, Fedora 40 or Arch
+Linux. If it complains about FUSE, start it with `--appimage-extract-and-run`.
+
+GTK is included, but gamescope is not: install your distribution's package to
+launch games. The AppImage adds two small files to
+`~/.local/share/applications`: a hidden entry when it first launches a game, so
+that GNOME does not ask to share it every time, and a launcher when global
+shortcuts are turned on, because desktops only grant those to applications that
+they know.
+
+Capturing needs a desktop portal that supports screen casting, such as those of
+GNOME, KDE Plasma, Hyprland or wlroots compositors. Only GNOME has been tested.
+
 ## Building
 
 You need Rust 1.92 or newer, a C toolchain with clang, and the development files
@@ -40,8 +65,8 @@ desktop also uses to name the application in its permission dialogs. It also add
 a hidden entry for gamescope, without which GNOME asks to share a launched game
 every time.
 
-Capturing needs a desktop portal that supports screen casting, such as those of
-GNOME, KDE Plasma, Hyprland or wlroots compositors. Only GNOME has been tested.
+`make appimage` builds the AppImage in a Debian container with podman or docker,
+and puts it into `target/appimage`.
 
 ## Using it
 

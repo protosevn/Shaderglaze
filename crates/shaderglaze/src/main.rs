@@ -1,5 +1,6 @@
 //! Shaderglaze: real-time shader effects for Linux desktops.
 
+mod appimage;
 mod builtin;
 mod cli;
 mod download;
@@ -21,6 +22,8 @@ use tracing_subscriber::EnvFilter;
 pub const APP_ID: &str = "io.github.shaderglaze.Shaderglaze";
 
 fn main() -> ExitCode {
+    // SAFETY: this is the only thread so far.
+    unsafe { appimage::prepare() };
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
     tracing_subscriber::fmt()
         .with_env_filter(filter)

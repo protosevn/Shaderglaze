@@ -5,10 +5,13 @@ ID = io.github.shaderglaze.Shaderglaze
 GAMES = io.github.shaderglaze.Gamescope
 SHARE = $(DESTDIR)$(PREFIX)/share
 
-.PHONY: all install uninstall
+.PHONY: all appimage install uninstall
 
 all:
 	cargo build --release --locked
+
+appimage:
+	packaging/appimage/build.sh
 
 install:
 	install -Dm755 target/release/shaderglaze $(DESTDIR)$(PREFIX)/bin/shaderglaze

@@ -48,6 +48,11 @@ pub fn install_icon() -> Result<PathBuf> {
     install("icons", &[ICON])
 }
 
+/// Puts the icon into the theme folder `root`.
+pub fn install_icon_to(root: &Path) -> Result<()> {
+    write_to(root, &[ICON])
+}
+
 fn install(folder: &str, files: &[(&str, &str)]) -> Result<PathBuf> {
     let dirs = directories::ProjectDirs::from("", "", "shaderglaze")
         .context("there is no home directory")?;
