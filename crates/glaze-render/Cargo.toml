@@ -1,0 +1,20 @@
+[package]
+name = "glaze-render"
+description = "Vulkan filter-chain renderer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+glaze-shader.workspace = true
+anyhow.workspace = true
+ash.workspace = true
+bytemuck.workspace = true
+image.workspace = true
+libc.workspace = true
+rayon.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tracing-subscriber.workspace = true

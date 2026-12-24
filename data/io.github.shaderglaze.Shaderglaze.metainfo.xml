@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.shaderglaze.Shaderglaze</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <name>Shaderglaze</name>
+  <summary>Real-time shader effects for screens and windows</summary>
+  <description>
+    <p>
+      Shaderglaze shows a screen, a window, a camera or an image through a GPU
+      shader: CRT televisions, handheld displays, video tape, upscalers and
+      anything else written in the slang shader format that RetroArch uses.
+    </p>
+    <ul>
+      <li>Captures screens and windows through the desktop portal</li>
+      <li>Starts games and passes the mouse and keyboard on to them</li>
+      <li>Renders with Vulkan, without copying frames through memory</li>
+      <li>Adjusts every shader parameter live</li>
+      <li>Saves shader and settings to profiles</li>
+    </ul>
+  </description>
+  <url type="homepage">https://github.com/protosevn/Shaderglaze</url>
+  <url type="bugtracker">https://github.com/protosevn/Shaderglaze/issues</url>
+  <launchable type="desktop-id">io.github.shaderglaze.Shaderglaze.desktop</launchable>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-23"/>
+  </releases>
+</component>

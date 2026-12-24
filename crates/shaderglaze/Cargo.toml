@@ -1,0 +1,32 @@
+[package]
+name = "shaderglaze"
+description.workspace = true
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+glaze-shader.workspace = true
+glaze-render.workspace = true
+glaze-capture.workspace = true
+adw.workspace = true
+anyhow.workspace = true
+ashpd.workspace = true
+async-channel.workspace = true
+clap.workspace = true
+crossbeam-channel.workspace = true
+directories.workspace = true
+flate2.workspace = true
+futures-util.workspace = true
+gdk-wayland.workspace = true
+gtk.workspace = true
+image.workspace = true
+serde.workspace = true
+tar.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+ureq.workspace = true
+x11rb.workspace = true

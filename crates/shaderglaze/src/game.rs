@@ -1,0 +1,188 @@
+//! Starting games inside gamescope, which offers their picture to capture and
+//! hands them the mouse and keyboard its own window gets.
+
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::{Context as _, Result, bail};
+use glaze_render::Size;
+use gtk::{gio, glib};
+use gtk::{gio::prelude::*, glib::KeyFileFlags};
+use serde::{Deserialize, Serialize};
+
+const GAMESCOPE: &str = "gamescope";
+const ENTRY: &str = "Desktop Entry";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Game {
+    pub name: String,
+    pub command: Vec<String>,
+    /// Where to run it. Many older games look for their files there.
+    pub folder: Option<PathBuf>,
+}
+
+impl Game {
+    pub fn from_command(command: Vec<String>) -> Self {
+        let program = command.first().map(Path::new);
+        let name = program.and_then(Path::file_name).unwrap_or_default();
+        Self {
+            name: name.to_string_lossy().into_owned(),
+            command,
+            folder: None,
+        }
+    }
+
+    pub fn from_file(path: &Path) -> Self {
+        Self {
+            folder: path.parent().map(Path::to_owned),
+            ..Self::from_command(vec![path.to_string_lossy().into_owned()])
+        }
+    }
+
+    /// Starts the game for a screen of this size, with its refresh rate in
+    /// hertz, and returns the process ID of its gamescope.
+    ///
+    /// The game is not stopped with Shaderglaze, so nobody loses progress.
+    pub fn launch(&self, screen: Size, refresh: u32) -> Result<u32> {
+        if find_program(GAMESCOPE).is_none() {
+            bail!(
+                "Games are started with gamescope, which is not installed. \
+                 Your distribution most likely has a package called “gamescope”."
+            );
+        }
+        let program = self.command.first().context("There is nothing to start.")?;
+        if find_program(program).is_none() {
+            // Gamescope would only show an empty screen for a moment.
+            bail!("“{program}” is not a program that can be run.");
+        }
+        let mut command = Command::new(GAMESCOPE);
+        command
+            .arg("--fullscreen")
+            // Otherwise the game is a layer of its own in gamescope's window,
+            // and desktops capture it cropped when it does not fill the screen.
+            .arg("--force-composition")
+            .args(["--output-width", &screen.width.to_string()])
+            .args(["--output-height", &screen.height.to_string()])
+            .args(["--nested-refresh", &refresh.to_string()])
+            .arg("--")
+            .args(&self.command)
+            .stdin(Stdio::null());
+        if let Some(folder) = self.folder.as_ref().filter(|f| f.is_dir()) {
+            command.current_dir(folder);
+        }
+        tracing::info!(?command, "starting a game");
+        let mut child = command.spawn().context("Could not start gamescope")?;
+        let process = child.id();
+        // Without someone waiting for it, it would never quite go away.
+        std::thread::Builder::new()
+            .name("game".into())
+            .spawn(move || match child.wait() {
+                Ok(status) => tracing::info!("the game has closed: {status}"),
+                Err(error) => tracing::warn!("could not wait for the game: {error}"),
+            })?;
+        Ok(process)
+    }
+}
+
+/// Finds a program the way a shell would.
+fn find_program(name: &str) -> Option<PathBuf> {
+    let runs = |path: &PathBuf| {
+        path.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    if name.contains('/') {
+        return Some(PathBuf::from(name)).filter(runs);
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|folder| folder.join(name))
+        .find(runs)
+}
+
+/// The games in the application menu, by name.
+pub fn installed() -> Vec<(Game, Option<gio::Icon>)> {
+    let mut games: Vec<_> = gio::AppInfo::all()
+        .into_iter()
+        .filter(|app| app.should_show())
+        .filter_map(|app| {
+            let entry = glib::KeyFile::new();
+            let file = Path::new("applications").join(app.id()?);
+            entry.load_from_data_dirs(file, KeyFileFlags::NONE).ok()?;
+            Some((from_entry(app.name().into(), &entry)?, app.icon()))
+        })
+        .collect();
+    games.sort_by_key(|(game, _)| game.name.to_lowercase());
+    games
+}
+
+fn from_entry(name: String, entry: &glib::KeyFile) -> Option<Game> {
+    let text = |key| entry.string(ENTRY, key).ok().filter(|t| !t.is_empty());
+    if !text("Categories")?.split(';').any(|c| c == "Game") {
+        return None;
+    }
+    let command = parse_exec(&text("Exec")?)?;
+    // These only ask a running Steam to start the game, outside gamescope.
+    if command.iter().any(|part| part.starts_with("steam://")) {
+        return None;
+    }
+    Some(Game {
+        name,
+        command,
+        folder: text("Path").map(|path| PathBuf::from(path.as_str())),
+    })
+}
+
+/// Splits an `Exec` line and drops its placeholders for files.
+fn parse_exec(line: &str) -> Option<Vec<String>> {
+    let parts = glib::shell_parse_argv(line).ok()?;
+    let parts = parts.into_iter().filter_map(|p| p.into_string().ok());
+    let command: Vec<_> = parts
+        .filter(|p| !(p.len() == 2 && p.starts_with('%') && p != "%%"))
+        .map(|p| p.replace("%%", "%"))
+        .collect();
+    (!command.is_empty()).then_some(command)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(lines: &str) -> Option<Game> {
+        let file = glib::KeyFile::new();
+        file.load_from_data(&format!("[{ENTRY}]\n{lines}"), KeyFileFlags::NONE)
+            .unwrap();
+        from_entry("A Game".into(), &file)
+    }
+
+    #[test]
+    fn games_are_read_from_the_application_menu() {
+        let game = entry(
+            "Exec=\"/games/My Game/run.sh\" --rate 100%% %U\n\
+             Path=/games/My Game\nCategories=Game;Emulator;\n",
+        );
+        let expected = Game {
+            name: "A Game".into(),
+            command: ["/games/My Game/run.sh", "--rate", "100%"]
+                .map(str::to_owned)
+                .to_vec(),
+            folder: Some("/games/My Game".into()),
+        };
+        assert_eq!(game, Some(expected));
+    }
+
+    #[test]
+    fn what_cannot_run_in_gamescope_is_left_out() {
+        assert_eq!(entry("Exec=editor %F\nCategories=Graphics;\n"), None);
+        assert_eq!(entry("Exec=editor\n"), None);
+        let steam = "Exec=steam steam://rungameid/1\nCategories=Game;\n";
+        assert_eq!(entry(steam), None);
+    }
+
+    #[test]
+    fn a_missing_program_is_noticed() {
+        assert!(find_program("sh").is_some());
+        assert!(find_program("/bin/sh").is_some());
+        assert_eq!(find_program("/etc/passwd"), None);
+        assert_eq!(find_program("there-is-no-such-program"), None);
+    }
+}

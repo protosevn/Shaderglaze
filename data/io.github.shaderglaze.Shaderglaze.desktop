@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Shaderglaze
+GenericName=Screen Shader
+Comment=Real-time shader effects for screens, windows, cameras and images
+Exec=shaderglaze %F
+Icon=io.github.shaderglaze.Shaderglaze
+Terminal=false
+Categories=Graphics;
+Keywords=shader;crt;scanlines;retro;filter;capture;
+MimeType=image/png;image/jpeg;image/webp;image/bmp;
+StartupNotify=true

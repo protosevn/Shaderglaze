@@ -1,0 +1,5 @@
+# Colour smear, jitter and tracking errors.
+shaders = 1
+shader0 = src/tape.slang
+filter_linear0 = true
+wrap_mode0 = clamp_to_edge

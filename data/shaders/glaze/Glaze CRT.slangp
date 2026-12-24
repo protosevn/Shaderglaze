@@ -1,0 +1,26 @@
+# An aperture-grille television with halation.
+shaders = 4
+
+shader0 = src/linearize.slang
+alias0 = Linear
+filter_linear0 = false
+float_framebuffer0 = true
+scale_type0 = source
+scale0 = 1.0
+
+shader1 = src/blur-x.slang
+filter_linear1 = true
+float_framebuffer1 = true
+scale_type1 = source
+scale1 = 1.0
+wrap_mode1 = clamp_to_edge
+
+shader2 = src/blur-y.slang
+filter_linear2 = true
+float_framebuffer2 = true
+scale_type2 = source
+scale2 = 1.0
+wrap_mode2 = clamp_to_edge
+
+shader3 = src/crt.slang
+filter_linear3 = true

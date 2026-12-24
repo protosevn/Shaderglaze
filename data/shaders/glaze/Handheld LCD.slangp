@@ -1,0 +1,4 @@
+# Visible pixel cells and slow response.
+shaders = 1
+shader0 = src/lcd.slang
+filter_linear0 = false

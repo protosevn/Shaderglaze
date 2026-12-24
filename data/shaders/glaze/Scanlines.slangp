@@ -1,0 +1,4 @@
+# Plain dark lines between rows of pixels.
+shaders = 1
+shader0 = src/scanlines.slang
+filter_linear0 = false

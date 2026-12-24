@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+# Gives the windows of gamescope a name that stays the same. Without it, GNOME
+# asks again and again whether Shaderglaze may capture a game it launched.
+Name=Gamescope
+Comment=Runs games in a window of their own
+Exec=gamescope
+TryExec=gamescope
+Icon=applications-games
+NoDisplay=true
+StartupWMClass=gamescope

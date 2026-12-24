@@ -1,0 +1,21 @@
+[package]
+name = "glaze-capture"
+description = "PipeWire screen, window and camera capture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+glaze-render.workspace = true
+anyhow.workspace = true
+ashpd.workspace = true
+image.workspace = true
+libc.workspace = true
+parking_lot.workspace = true
+pipewire.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tracing-subscriber.workspace = true

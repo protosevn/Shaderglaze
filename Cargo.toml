@@ -1,0 +1,51 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "GPL-3.0-only"
+description = "Real-time shader effects for Linux desktops, windows and images"
+
+[workspace.dependencies]
+glaze-shader = { path = "crates/glaze-shader" }
+glaze-render = { path = "crates/glaze-render" }
+glaze-capture = { path = "crates/glaze-capture" }
+
+adw = { package = "libadwaita", version = "0.9", features = ["v1_6"] }
+anyhow = "1"
+ash = { version = "0.38", default-features = false, features = ["loaded", "debug", "std"] }
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "screencast", "global_shortcuts"] }
+async-channel = "2"
+blake3 = "1"
+bytemuck = { version = "1", features = ["derive"] }
+clap = { version = "4", features = ["derive"] }
+crossbeam-channel = "0.5"
+directories = "6"
+flate2 = "1"
+futures-util = { version = "0.3", default-features = false }
+gdk-wayland = { package = "gdk4-wayland", version = "0.11" }
+gtk = { package = "gtk4", version = "0.11", features = ["v4_16"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tga", "webp", "gif"] }
+libc = "0.2"
+parking_lot = "0.12"
+pipewire = { version = "0.10", features = ["v1_0_0"] }
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+shaderc = "0.10"
+tar = { version = "0.4", default-features = false }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ureq = "3"
+x11rb = { version = "0.13", features = ["dl-libxcb", "randr", "shape"] }
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
