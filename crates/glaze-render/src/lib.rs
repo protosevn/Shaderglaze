@@ -19,7 +19,7 @@ mod source;
 mod stages;
 mod uniforms;
 
-pub use chain::{FilterChain, PreparedPreset};
+pub use chain::{FilterChain, PreparedPreset, missing_textures};
 pub use context::{Context, ContextOptions, GpuInfo};
 pub use geometry::{Aspect, Crop, DisplayOptions, Geometry, Rect, Size, Zoom};
 pub use output::{DmabufPlane, ExportedImage, FormatModifier, OutputFrame};

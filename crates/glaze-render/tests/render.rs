@@ -400,6 +400,27 @@ fn textures_and_mipmaps() {
 }
 
 #[test]
+fn undeclared_textures_are_empty() {
+    let Some(mut b) = Bench::new("undeclared") else {
+        return;
+    };
+    b.preset(
+        &["layout(set = 0, binding = 2) uniform sampler2D Label;
+           void main() {
+               vec4 label = texture(Label, uv);
+               color = mix(texture(Source, uv), vec4(1.0), label.a) + label;
+           }"],
+        "",
+    );
+    let prepared = PreparedPreset::load(&b.dir.join("test.slangp")).unwrap();
+    let chain = FilterChain::build(&b.context, &prepared).unwrap();
+    assert_eq!(chain.missing_textures(), ["Label"]);
+    b.load(8, 8, unique);
+    let out = b.draw(8, 8);
+    assert_eq!(at(&out, 3, 5), unique(3, 5));
+}
+
+#[test]
 fn unsized_wrong_and_hostile_input_is_refused() {
     let Some(mut b) = Bench::new("hostile") else {
         return;

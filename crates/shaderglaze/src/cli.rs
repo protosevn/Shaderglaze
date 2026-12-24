@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use glaze_render::{Aspect, Context, DisplayOptions, Size, SourceFrame};
-use glaze_shader::Library;
+use glaze_shader::{CompiledPreset, Library};
 
 use crate::engine;
 use crate::profile::{self, Profile};
@@ -265,16 +265,32 @@ fn check(shaders: &[String], library: &Library) -> Result<()> {
     }
     let mut failed = 0;
     for path in &presets {
-        if let Err(error) = glaze_shader::compile_preset(path) {
-            failed += 1;
-            println!("{}: {error:#}", path.display());
+        let problems = match glaze_shader::compile_preset(path) {
+            Ok(preset) => texture_problems(&preset),
+            Err(error) => vec![format!("{error:#}")],
+        };
+        failed += usize::from(!problems.is_empty());
+        for problem in problems {
+            println!("{}: {problem}", path.display());
         }
     }
     println!("{} of {} are fine", presets.len() - failed, presets.len());
     if failed > 0 {
-        bail!("{failed} did not compile");
+        bail!("{failed} have problems");
     }
     Ok(())
+}
+
+fn texture_problems(preset: &CompiledPreset) -> Vec<String> {
+    let files = preset.luts.iter().filter(|lut| !lut.path.is_file());
+    files
+        .map(|lut| format!("the texture {} does not exist", lut.path.display()))
+        .chain(
+            glaze_render::missing_textures(preset)
+                .iter()
+                .map(|name| format!("nothing provides the texture `{name}`")),
+        )
+        .collect()
 }
 
 #[cfg(test)]

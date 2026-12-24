@@ -501,7 +501,17 @@ impl Window {
             }
             Event::Unchanged { sleep } => self.viewport.unchanged(sleep),
             Event::Wake => self.viewport.start(),
-            Event::ShaderLoaded { path, parameters } => {
+            Event::ShaderLoaded {
+                path,
+                parameters,
+                missing,
+            } => {
+                if !missing.is_empty() {
+                    self.toast(&format!(
+                        "The shader lacks a texture: {}",
+                        missing.join(", ")
+                    ));
+                }
                 self.parameters_page.set(&parameters);
                 self.library_page.select(path.as_deref());
                 self.shader.replace(path);

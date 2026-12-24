@@ -65,6 +65,8 @@ pub enum Event {
     ShaderLoaded {
         path: Option<PathBuf>,
         parameters: Vec<ShaderParameter>,
+        /// Textures that nothing provides.
+        missing: Vec<String>,
     },
     ShaderFailed {
         path: PathBuf,
@@ -500,6 +502,7 @@ impl Worker {
                     self.tell(Event::ShaderLoaded {
                         path: None,
                         parameters: Vec::new(),
+                        missing: Vec::new(),
                     });
                     self.touch();
                 }
@@ -545,10 +548,12 @@ impl Worker {
         for parameter in &parameters {
             chain.set_parameter(&parameter.info.name, parameter.value);
         }
+        let missing = chain.missing_textures().to_vec();
         self.renderer.set_chain(*chain);
         self.tell(Event::ShaderLoaded {
             path: Some(path),
             parameters,
+            missing,
         });
         self.touch();
     }

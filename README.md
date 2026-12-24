@@ -187,12 +187,20 @@ cargo test --workspace                        # some tests need a Vulkan GPU
 cargo run --release -p glaze-render --example library -- path/to/slang-shaders
 ```
 
-The second command renders every preset in a folder and lists those that fail. Of
-the 2,698 in the libretro collection, 19 do not load, because they refer to
-missing files or undeclared textures, and 2 draw nothing. The validation layer
-also objects to 439 of them, mostly Mega Bezel, whose fragment shaders declare
-inputs that their vertex shaders never write. It stops after ten complaints
-unless `VK_KHRONOS_VALIDATION_DUPLICATE_MESSAGE_LIMIT=0` is set.
+The second command renders every preset in a folder, with the Vulkan validation
+layer, and lists those that fail. All 2,692 in the libretro collection load, and
+the validation layer has no complaints. Three of them stay black:
+
+- `ntsc/ntsc-xot` reads outside its own arrays, which gives a different result on
+  every GPU.
+- `subframe-bfi/120hz-safe-BFI` blanks every other refresh of a 120 Hz screen.
+  Shaderglaze draws each picture once, so only the blank half is left.
+- `crt-super-xbr` in the folder `bezel/Mega_Bezel/shaders` is a part of Mega
+  Bezel, and needs the rest of it.
+
+Shaderglaze makes up for some mistakes in presets: a texture that nothing provides
+is empty, and values that a vertex shader forgets to write are zero.
+`shaderglaze check` reports missing textures.
 
 Set `SHADERGLAZE_VALIDATION=1` to use the Vulkan validation layer, and `RUST_LOG`
 to see more messages.

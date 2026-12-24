@@ -50,6 +50,28 @@ pub struct Reflection {
     pub textures: Vec<SampledTexture>,
 }
 
+/// Something the vertex stage passes to the fragment stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Varying {
+    pub location: u32,
+    /// How many locations it takes up.
+    pub slots: u32,
+    /// `None` for arrays and such.
+    pub ty: Option<MemberType>,
+}
+
+/// What the fragment stage reads although the vertex stage does not write it.
+pub(crate) fn unwritten(vertex: &[u32], fragment: &[u32]) -> Result<Vec<Varying>> {
+    let written = Module::parse(vertex)?.varyings(STORAGE_OUTPUT);
+    let mut read = Module::parse(fragment)?.varyings(STORAGE_INPUT);
+    read.retain(|r| {
+        let overlaps =
+            |w: &Varying| w.location < r.location + r.slots && r.location < w.location + w.slots;
+        !written.iter().any(overlaps)
+    });
+    Ok(read)
+}
+
 impl Reflection {
     pub fn from_spirv(words: &[u32]) -> Result<Self> {
         Module::parse(words)?.reflect()
@@ -118,12 +140,15 @@ mod op {
     pub const MEMBER_DECORATE: u32 = 72;
 }
 
+const DECORATION_LOCATION: u32 = 30;
 const DECORATION_BINDING: u32 = 33;
 const DECORATION_DESCRIPTOR_SET: u32 = 34;
 const DECORATION_OFFSET: u32 = 35;
 
 const STORAGE_UNIFORM_CONSTANT: u32 = 0;
+const STORAGE_INPUT: u32 = 1;
 const STORAGE_UNIFORM: u32 = 2;
+const STORAGE_OUTPUT: u32 = 3;
 const STORAGE_PUSH_CONSTANT: u32 = 9;
 
 #[derive(Debug, Clone)]
@@ -143,6 +168,7 @@ struct Module {
     names: HashMap<u32, String>,
     member_names: HashMap<(u32, u32), String>,
     offsets: HashMap<(u32, u32), u32>,
+    locations: HashMap<u32, u32>,
     bindings: HashMap<u32, u32>,
     sets: HashMap<u32, u32>,
     types: HashMap<u32, Type>,
@@ -187,6 +213,9 @@ impl Module {
                     .insert((arg(0)?, arg(1)?), string(args.get(2..)?));
             }
             op::DECORATE => match arg(1)? {
+                DECORATION_LOCATION => {
+                    self.locations.insert(arg(0)?, arg(2)?);
+                }
                 DECORATION_BINDING => {
                     self.bindings.insert(arg(0)?, arg(2)?);
                 }
@@ -272,6 +301,33 @@ impl Module {
             }
         }
         Ok(out)
+    }
+
+    fn varyings(&self, wanted: u32) -> Vec<Varying> {
+        let variables = self.variables.iter().filter(|v| v.2 == wanted);
+        variables
+            .filter_map(|(pointer, id, _)| {
+                let Some(&Type::Pointer { to }) = self.types.get(pointer) else {
+                    return None;
+                };
+                Some(Varying {
+                    location: *self.locations.get(id)?,
+                    slots: self.slots(to),
+                    ty: self.member_type(to),
+                })
+            })
+            .collect()
+    }
+
+    fn slots(&self, id: u32) -> u32 {
+        match self.types.get(&id) {
+            Some(&Type::Matrix { column, count }) => self.slots(column) * count,
+            Some(&Type::Array { of, length }) => {
+                self.slots(of) * self.constants.get(&length).copied().unwrap_or(1)
+            }
+            Some(Type::Struct { members }) => members.iter().map(|&m| self.slots(m)).sum(),
+            _ => 1,
+        }
     }
 
     fn check_set(&self, id: u32) -> Result<()> {

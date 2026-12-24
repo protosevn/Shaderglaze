@@ -142,6 +142,19 @@ impl Preset {
     }
 }
 
+/// Whether a file describes a preset. Some only have parameter values for other
+/// presets to `#reference`.
+pub(crate) fn is_complete(path: &Path) -> bool {
+    // One that cannot be read should be listed, and say why when it is picked.
+    read_text(path).map_or(true, |text| {
+        text.lines().any(|line| {
+            let line = line.trim().trim_start_matches('\u{feff}');
+            let key = line.split_once('=').map(|(key, _)| unquote(key));
+            line.starts_with("#reference") || key == Some("shaders")
+        })
+    })
+}
+
 struct Entry {
     value: String,
     /// Paths are relative to the file that mentions them, which with
@@ -314,7 +327,17 @@ impl Reader<'_> {
 
     fn path(&mut self, key: &str) -> Option<PathBuf> {
         let value = self.get(key).filter(|v| !v.is_empty())?;
-        Some(resolve_path(&self.entries[key].base, &value))
+        let base = &self.entries[key].base;
+        let path = resolve_path(base, &value);
+        if !path.exists() {
+            // Some collections have copies of presets one folder further down,
+            // with the paths of the original.
+            let above = resolve_path(&base.join(".."), &value);
+            if above.exists() {
+                return Some(above);
+            }
+        }
+        Some(path)
     }
 
     fn flag(&mut self, key: &str) -> bool {
@@ -411,6 +434,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn textures_may_be_one_folder_further_up() {
+        let dir = dir("above");
+        std::fs::create_dir_all(dir.join("copies/tv")).unwrap();
+        std::fs::write(dir.join("mask.png"), "").unwrap();
+        let text = "shaders = 1\nshader0 = a.slang\ntextures = \"A;B\"\n\
+                    A = ../mask.png\nB = ../none.png\n";
+        let file = dir.join("copies/tv/a.slangp");
+        std::fs::write(&file, text).unwrap();
+        let textures = Preset::load(&file).unwrap().textures;
+        assert_eq!(textures[0].path, dir.join("mask.png"));
+        // One that is nowhere is reported where it should have been.
+        assert_eq!(textures[1].path, dir.join("copies/none.png"));
     }
 
     #[test]

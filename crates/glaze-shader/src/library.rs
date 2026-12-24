@@ -3,6 +3,10 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use rayon::prelude::*;
+
+use crate::preset::is_complete;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LibraryEntry {
     pub name: String,
@@ -56,6 +60,7 @@ impl Library {
         for root in roots {
             let mut found = Vec::new();
             walk(root, &mut found, 0);
+            let found: Vec<_> = found.into_par_iter().filter(|p| is_complete(p)).collect();
             for path in found {
                 let relative = path.strip_prefix(root).unwrap_or(&path).to_owned();
                 if !seen.insert(relative.clone()) {
@@ -124,8 +129,10 @@ mod tests {
         ] {
             let path = base.join(file);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, "").unwrap();
+            std::fs::write(path, "shaders = 1").unwrap();
         }
+        // Only meant to be used by other presets.
+        std::fs::write(base.join("a/crt/values.slangp"), "GAIN = 2").unwrap();
         let library = Library::scan(&[base.join("a"), base.join("b"), base.join("missing")]);
         assert_eq!(library.entries.len(), 2);
         let geom = library.find("crt", "geom").unwrap();

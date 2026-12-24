@@ -47,12 +47,27 @@ const BOTH_STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
 pub struct PreparedPreset {
     pub preset: CompiledPreset,
     luts: Vec<RgbaImage>,
+    missing: Vec<String>,
+}
+
+/// The textures that a preset's shaders want, but that it does not declare.
+pub fn missing_textures(preset: &CompiledPreset) -> Vec<String> {
+    let mut missing = Vec::new();
+    for (index, pass) in preset.passes.iter().enumerate() {
+        for texture in &pass.reflection.textures {
+            let known = TextureRef::from_name(&texture.name, index, preset).is_some();
+            if !known && !missing.contains(&texture.name) {
+                missing.push(texture.name.clone());
+            }
+        }
+    }
+    missing
 }
 
 impl PreparedPreset {
     pub fn load(path: &Path) -> Result<Self> {
-        let preset = glaze_shader::compile_preset(path)?;
-        let luts = preset
+        let mut preset = glaze_shader::compile_preset(path)?;
+        let mut luts = preset
             .luts
             .par_iter()
             .map(|lut| {
@@ -61,8 +76,26 @@ impl PreparedPreset {
                 })?;
                 Ok(image.into_rgba8())
             })
-            .collect::<Result<_>>()?;
-        Ok(Self { preset, luts })
+            .collect::<Result<Vec<_>>>()?;
+        // An empty texture in their place usually costs only a detail, such as
+        // a label, where giving up would cost the whole picture.
+        let missing = missing_textures(&preset);
+        for name in &missing {
+            tracing::warn!("{}: nothing provides the texture `{name}`", path.display());
+            luts.push(RgbaImage::new(1, 1));
+            preset.luts.push(Lut {
+                name: name.clone(),
+                path: Default::default(),
+                linear: false,
+                mipmap: false,
+                wrap: WrapMode::default(),
+            });
+        }
+        Ok(Self {
+            preset,
+            luts,
+            missing,
+        })
     }
 
     /// Shows the input as it is.
@@ -76,6 +109,7 @@ impl PreparedPreset {
                 parameters: Vec::new(),
             },
             luts: Vec::new(),
+            missing: Vec::new(),
         }
     }
 }
@@ -146,6 +180,7 @@ impl Drop for DescriptorPool {
 
 pub struct FilterChain {
     name: String,
+    missing: Vec<String>,
     passes: Vec<Pass>,
     images: Vec<PassImages>,
     luts: Vec<Image>,
@@ -183,6 +218,7 @@ impl FilterChain {
 
         let mut chain = Self {
             name: preset.name.clone(),
+            missing: prepared.missing.clone(),
             images: passes.iter().map(|_| PassImages::default()).collect(),
             passes,
             luts: upload_luts(context, &preset.luts, &prepared.luts)?,
@@ -276,6 +312,11 @@ impl FilterChain {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Textures that the shaders want, but that nothing provides.
+    pub fn missing_textures(&self) -> &[String] {
+        &self.missing
     }
 
     pub fn parameters(&self) -> &[Parameter] {

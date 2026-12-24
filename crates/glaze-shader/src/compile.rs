@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use rayon::prelude::*;
 
 use crate::preset::{Preset, PresetPass, WrapMode};
-use crate::reflect::Reflection;
+use crate::reflect::{MemberType, Reflection, Varying, unwritten};
 use crate::source::{Parameter, ShaderSource};
 use crate::{Error, Result};
 
@@ -95,8 +95,11 @@ fn compile_pass(
     cache: Option<&Cache>,
 ) -> Result<(CompiledPass, Vec<Parameter>)> {
     let source = ShaderSource::load(&config.path)?;
-    let vertex = compile_stage(&source.path, Stage::Vertex, &source.vertex, cache)?;
+    let mut vertex = compile_stage(&source.path, Stage::Vertex, &source.vertex, cache)?;
     let fragment = compile_stage(&source.path, Stage::Fragment, &source.fragment, cache)?;
+    if let Some(text) = write_zeros(&source.vertex, &unwritten(&vertex, &fragment)?) {
+        vertex = compile_stage(&source.path, Stage::Vertex, &text, cache)?;
+    }
     let reflection = Reflection::from_spirv(&vertex)?.merge(Reflection::from_spirv(&fragment)?)?;
     let pass = CompiledPass {
         alias: config.alias.clone().or(source.name),
@@ -107,6 +110,38 @@ fn compile_pass(
         reflection,
     };
     Ok((pass, source.parameters))
+}
+
+/// Extends a vertex shader so that it also writes `missing`. Reading something
+/// that was never written gives a different result on every GPU, but plenty of
+/// shaders do it.
+fn write_zeros(vertex: &str, missing: &[Varying]) -> Option<String> {
+    let (mut outputs, mut writes) = (String::new(), String::new());
+    for varying in missing {
+        let location = varying.location;
+        let (flat, ty) = match varying.ty {
+            Some(MemberType::Float) => ("", "float"),
+            Some(MemberType::Vec2) => ("", "vec2"),
+            Some(MemberType::Vec3) => ("", "vec3"),
+            Some(MemberType::Vec4) => ("", "vec4"),
+            Some(MemberType::Int) => ("flat ", "int"),
+            Some(MemberType::Uint) => ("flat ", "uint"),
+            Some(MemberType::Mat4) | None => continue,
+        };
+        outputs +=
+            &format!("layout(location = {location}) {flat}out {ty} glaze_zero_{location};\n");
+        writes += &format!(" glaze_zero_{location} = {ty}(0);");
+    }
+    if outputs.is_empty() {
+        return None;
+    }
+    // Nothing but comments may come before the version.
+    let version = vertex.find("#version")?;
+    let start = version + vertex[version..].find('\n')? + 1;
+    let (head, body) = vertex.split_at(start);
+    Some(format!(
+        "{head}#define main glaze_main\n{body}\n#undef main\n{outputs}void main() {{ glaze_main();{writes} }}\n"
+    ))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,6 +316,26 @@ void main() { color = texture(Source, uv) * params.GAIN * global.LAST + texture(
 
         let names: Vec<_> = r.textures.iter().map(|t| (&*t.name, t.binding)).collect();
         assert_eq!(names, [("Source", 2), ("OriginalHistory2", 3)]);
+    }
+
+    #[test]
+    fn the_vertex_stage_writes_everything_that_is_read() {
+        let inputs = "layout(location = 1) in vec3 a;\nlayout(location = 2) flat in int b;\n\
+                      layout(location = 0) out vec4 color;";
+        let text = SHADER
+            .replace("layout(location = 0) out vec4 color;", inputs)
+            .replace("color = ", "color = vec4(a, float(b)) + ");
+        let source = ShaderSource::load(&write("read.slang", &text)).unwrap();
+        let compile = |stage, text: &str| compile_glsl(stage, text).unwrap();
+        let fragment = compile(Stage::Fragment, &source.fragment);
+
+        let missing = unwritten(&compile(Stage::Vertex, &source.vertex), &fragment).unwrap();
+        let found: Vec<_> = missing.iter().map(|v| (v.location, v.ty)).collect();
+        let expected = [(1, Some(MemberType::Vec3)), (2, Some(MemberType::Int))];
+        assert_eq!(found, expected);
+
+        let pass = &compile_preset(&source.path).unwrap().passes[0];
+        assert_eq!(unwritten(&pass.vertex, &fragment).unwrap(), []);
     }
 
     #[test]
