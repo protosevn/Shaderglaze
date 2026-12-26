@@ -21,7 +21,7 @@ use super::preferences;
 use super::viewport::{Viewport, accepted_formats};
 use crate::cli::{FileKind, WindowArgs, kind_of};
 use crate::engine::{Closed, Command, Engine, Event, Frame};
-use crate::game::Game;
+use crate::game::{Game, Running};
 use crate::hotkeys::{self, Hotkeys};
 use crate::overlay::OverlayTarget;
 use crate::profile::{self, Profile, ShaderRef};
@@ -122,6 +122,8 @@ pub struct Window {
     resume_click_through: Cell<bool>,
     /// The game that was started here, by the process ID of its gamescope.
     game: Cell<Option<(u32, Launch)>>,
+    /// The game from the command line. This window closes along with it.
+    companion: Cell<Option<u32>>,
     hide_timer: RefCell<Option<glib::SourceId>>,
     downloading: Cell<bool>,
     /// The last message that is replaced instead of waited for.
@@ -386,6 +388,7 @@ impl Window {
                 borrowed_fullscreen: Cell::new(false),
                 resume_click_through: Cell::new(false),
                 game: Cell::new(None),
+                companion: Cell::new(None),
                 hide_timer: RefCell::new(None),
                 downloading: Cell::new(false),
                 brief_toast: glib::WeakRef::new(),
@@ -449,8 +452,10 @@ impl Window {
                     #[strong]
                     game,
                     move |_, _| {
-                        if let Some(game) = game.take() {
-                            this.launch(game);
+                        if let Some(game) = game.take()
+                            && let Some(running) = this.launch(game)
+                        {
+                            this.close_along_with(running);
                         }
                     }
                 ));
@@ -570,6 +575,10 @@ impl Window {
                     return;
                 }
                 let too_early = matches!(game, Some((_, Launch::Starting)));
+                if too_early {
+                    // Whoever started it should be able to read why.
+                    self.companion.set(None);
+                }
                 self.close_view();
                 match reason {
                     Closed::ByUser => {}
@@ -759,16 +768,20 @@ impl Window {
     }
 
     /// Starts a game and shows it as soon as it has a picture.
-    pub fn launch(&self, game: Game) {
+    pub fn launch(&self, game: Game) -> Option<Running> {
         let monitor = self.monitor();
         let size = monitor
             .as_ref()
             .map_or(Size::new(1920, 1080), size_in_pixels);
         let refresh = (refresh_rate(monitor.as_ref()) / 1000.0).round() as u32;
-        let process = match game.launch(size, refresh) {
-            Ok(process) => process,
-            Err(error) => return self.report("Could Not Start the Game", &format!("{error:#}")),
+        let running = match game.launch(size, refresh) {
+            Ok(running) => running,
+            Err(error) => {
+                self.report("Could Not Start the Game", &format!("{error:#}"));
+                return None;
+            }
         };
+        let process = running.process;
         self.brief_toast(
             &format!("Starting {}…", glib::markup_escape_text(&game.name)),
             4,
@@ -778,6 +791,32 @@ impl Window {
         self.game.set(Some((process, Launch::Starting)));
         self.settings.borrow_mut().add_recent_game(game);
         self.save_settings();
+        Some(running)
+    }
+
+    /// Closes the window when the game does, unless it is needed for something
+    /// else by then.
+    fn close_along_with(self: &Rc<Self>, game: Running) {
+        self.companion.set(Some(game.process));
+        glib::spawn_future_local(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            async move {
+                if game.closed.recv().await.is_err() || this.companion.take().is_none() {
+                    return;
+                }
+                let needed = match this.game.get() {
+                    // There is about to be an explanation.
+                    Some((process, stage)) if process == game.process => stage == Launch::Starting,
+                    _ => *this.source.borrow() != Source::None,
+                };
+                if !needed {
+                    // Asking it to close would only close a dialog that is open.
+                    this.remember_session();
+                    this.window.destroy();
+                }
+            }
+        ));
     }
 
     /// Asks the desktop for the game's window, now that there is one.

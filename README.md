@@ -115,6 +115,9 @@ asks what to share: pick the game, and leave *Remember this selection* on. A gam
 that is launched keeps running if you close Shaderglaze. Steam games are not
 listed, because Steam would start them outside gamescope.
 
+To do the same from a menu entry or another launcher, put `shaderglaze --launch`
+in front of the game's own command. Shaderglaze then closes when the game does.
+
 **Or use a game that is already running:**
 
 1. Make the game fullscreen or borderless, and capture its window.

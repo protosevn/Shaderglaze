@@ -30,8 +30,8 @@ pub struct WindowArgs {
     /// Capture a camera whose name contains this
     #[arg(long, value_name = "NAME", conflicts_with = "capture")]
     pub camera: Option<String>,
-    /// Start a game inside gamescope and show it through the shader. Comes
-    /// last, because everything after it belongs to the game
+    /// Start a game inside gamescope, show it through the shader, and close
+    /// along with it. Comes last, because everything after it belongs to the game
     #[arg(
         long,
         value_name = "COMMAND",

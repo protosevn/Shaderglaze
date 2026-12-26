@@ -29,6 +29,14 @@ pub struct Game {
     pub folder: Option<PathBuf>,
 }
 
+/// A game that was started.
+pub struct Running {
+    /// The process ID of its gamescope.
+    pub process: u32,
+    /// Hears about it when the game has closed.
+    pub closed: async_channel::Receiver<()>,
+}
+
 impl Game {
     pub fn from_command(command: Vec<String>) -> Self {
         let program = command.first().map(Path::new);
@@ -48,10 +56,10 @@ impl Game {
     }
 
     /// Starts the game for a screen of this size, with its refresh rate in
-    /// hertz, and returns the process ID of its gamescope.
+    /// hertz.
     ///
     /// The game is not stopped with Shaderglaze, so nobody loses progress.
-    pub fn launch(&self, screen: Size, refresh: u32) -> Result<u32> {
+    pub fn launch(&self, screen: Size, refresh: u32) -> Result<Running> {
         if find_program(GAMESCOPE).is_none() {
             bail!(
                 "Games are started with gamescope, which is not installed. \
@@ -87,14 +95,19 @@ impl Game {
         tracing::info!(?command, "starting a game");
         let mut child = command.spawn().context("Could not start gamescope")?;
         let process = child.id();
+        let (sender, closed) = async_channel::bounded(1);
         // Without someone waiting for it, it would never quite go away.
         std::thread::Builder::new()
             .name("game".into())
             .spawn(move || match child.wait() {
-                Ok(status) => tracing::info!("the game has closed: {status}"),
+                Ok(status) => {
+                    tracing::info!("the game has closed: {status}");
+                    // Nobody may be interested.
+                    let _ = sender.send_blocking(());
+                }
                 Err(error) => tracing::warn!("could not wait for the game: {error}"),
             })?;
-        Ok(process)
+        Ok(Running { process, closed })
     }
 }
 
