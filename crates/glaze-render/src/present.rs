@@ -9,7 +9,7 @@ use ash::vk;
 
 use crate::context::Context;
 use crate::geometry::Size;
-use crate::output::OUTPUT_FORMAT;
+use crate::output::{HDR_FORMAT, OUTPUT_FORMAT};
 use crate::resource::{COLOR, Commands, FIRST_LEVEL, Image};
 
 /// How long to wait for a free image. The desktop keeps all of them while it
@@ -26,6 +26,8 @@ pub struct Presenter {
     swapchain: vk::SwapchainKHR,
     images: Vec<vk::Image>,
     size: Size,
+    steady: bool,
+    hdr: bool,
     built: Instant,
     /// Signalled once an image may be drawn to.
     acquired: vk::Semaphore,
@@ -43,30 +45,67 @@ pub(crate) struct Turn {
     pub drawn: vk::Semaphore,
 }
 
+/// Where to show pictures.
+#[derive(Debug, Clone, Copy)]
+pub enum Window {
+    X11 {
+        /// An `xcb_connection_t`.
+        connection: *mut c_void,
+        window: u32,
+    },
+    Wayland {
+        /// A `wl_display`.
+        display: *mut c_void,
+        /// A `wl_surface`.
+        surface: *mut c_void,
+        /// These do not have a size of their own.
+        size: Size,
+        /// Show pictures brighter than white.
+        hdr: bool,
+    },
+}
+
 impl Presenter {
     /// # Safety
     ///
-    /// `connection` must be a valid `xcb_connection_t` with a window `window`,
-    /// and both must exist for as long as the presenter.
-    pub unsafe fn new(
-        context: &Arc<Context>,
-        connection: *mut c_void,
-        window: u32,
-    ) -> Result<Self> {
-        let Some(present) = &context.present else {
-            bail!("this Vulkan driver cannot show pictures in X11 windows");
+    /// The pointers in `window` must be valid, and what they point to must
+    /// exist for as long as the presenter.
+    pub unsafe fn new(context: &Arc<Context>, window: Window) -> Result<Self> {
+        let unable = "this Vulkan driver cannot show pictures in windows";
+        let present = context.present.as_ref().context(unable)?;
+        let (mut wanted, mut hdr) = (Size::default(), false);
+        let surface = match window {
+            Window::X11 { connection, window } => {
+                let info = vk::XcbSurfaceCreateInfoKHR::default()
+                    .connection(connection.cast())
+                    .window(window);
+                let functions = present.xcb.as_ref().context(unable)?;
+                // SAFETY: promised by the caller.
+                unsafe { functions.create_xcb_surface(&info, None) }?
+            }
+            Window::Wayland {
+                display,
+                surface,
+                size,
+                hdr: wants_hdr,
+            } => {
+                (wanted, hdr) = (size, wants_hdr);
+                let info = vk::WaylandSurfaceCreateInfoKHR::default()
+                    .display(display.cast())
+                    .surface(surface.cast());
+                let functions = present.wayland.as_ref().context(unable)?;
+                // SAFETY: promised by the caller.
+                unsafe { functions.create_wayland_surface(&info, None) }?
+            }
         };
-        let info = vk::XcbSurfaceCreateInfoKHR::default()
-            .connection(connection.cast())
-            .window(window);
-        // SAFETY: promised by the caller.
-        let surface = unsafe { present.xcb.create_xcb_surface(&info, None) }?;
         // From here on, dropping it cleans up.
         let mut presenter = Self {
             surface,
             swapchain: vk::SwapchainKHR::null(),
             images: Vec::new(),
-            size: Size::default(),
+            size: wanted,
+            hdr,
+            steady: false,
             built: Instant::now(),
             acquired: vk::Semaphore::null(),
             drawn: Vec::new(),
@@ -95,6 +134,20 @@ impl Presenter {
         self.size
     }
 
+    pub fn is_hdr(&self) -> bool {
+        self.hdr
+    }
+
+    /// Steady means that every frame is shown, for one refresh of the screen
+    /// each. Otherwise the newest replaces those that still wait.
+    pub fn set_steady(&mut self, steady: bool) -> Result<()> {
+        if self.steady != steady {
+            self.steady = steady;
+            self.rebuild()?;
+        }
+        Ok(())
+    }
+
     fn semaphore(&self) -> Result<vk::Semaphore> {
         let info = vk::SemaphoreCreateInfo::default();
         // SAFETY: the device is alive.
@@ -120,21 +173,38 @@ impl Presenter {
             bail!("the window's images cannot be copied to");
         }
         // The values in the images are already what the screen should get.
-        let format = formats
-            .iter()
-            .find(|f| f.format == OUTPUT_FORMAT)
-            .or_else(|| {
-                formats
-                    .iter()
-                    .find(|f| f.format == vk::Format::R8G8B8A8_UNORM)
-            })
+        let (space, usable) = if self.hdr {
+            let other = vk::Format::A2R10G10B10_UNORM_PACK32;
+            (vk::ColorSpaceKHR::HDR10_ST2084_EXT, [HDR_FORMAT, other])
+        } else {
+            let other = vk::Format::R8G8B8A8_UNORM;
+            (vk::ColorSpaceKHR::SRGB_NONLINEAR, [OUTPUT_FORMAT, other])
+        };
+        let offered = |format| {
+            let mut formats = formats.iter();
+            formats.find(|f| f.format == format && f.color_space == space)
+        };
+        let format = usable
+            .into_iter()
+            .find_map(offered)
             .ok_or_else(|| anyhow!("the window has no usable pixel format"))?;
+        // Wayland's windows are as large as what is drawn to them.
+        let extent = match limits.current_extent {
+            vk::Extent2D {
+                width: u32::MAX, ..
+            } => vk::Extent2D {
+                width: self.size.width,
+                height: self.size.height,
+            },
+            extent => extent,
+        };
         // Neither tears. The first shows the newest frame instead of queueing,
         // so what is on screen is less old.
-        let mode = [vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::FIFO]
-            .into_iter()
-            .find(|mode| modes.contains(mode))
-            .unwrap_or(vk::PresentModeKHR::FIFO);
+        let mode = if !self.steady && modes.contains(&vk::PresentModeKHR::MAILBOX) {
+            vk::PresentModeKHR::MAILBOX
+        } else {
+            vk::PresentModeKHR::FIFO
+        };
         let most = match limits.max_image_count {
             0 => u32::MAX,
             count => count,
@@ -144,7 +214,7 @@ impl Presenter {
             .min_image_count((limits.min_image_count + 1).min(most))
             .image_format(format.format)
             .image_color_space(format.color_space)
-            .image_extent(limits.current_extent)
+            .image_extent(extent)
             .image_array_layers(1)
             .image_usage(usage)
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
@@ -177,8 +247,8 @@ impl Presenter {
         }
         self.images = images;
         self.built = Instant::now();
-        self.size = Size::new(limits.current_extent.width, limits.current_extent.height);
-        tracing::debug!(size = ?self.size, ?mode, images = self.images.len(), "made a swapchain");
+        self.size = Size::new(extent.width, extent.height);
+        tracing::debug!(size = ?self.size, ?mode, hdr = self.hdr, images = self.images.len(), "made a swapchain");
         Ok(())
     }
 
@@ -339,22 +409,27 @@ impl Drop for Presenter {
     }
 }
 
-/// Draws and shows one frame. `draw` returns the finished picture.
+/// Draws and shows one frame, and tells how long drawing took. `draw` returns
+/// the finished picture.
 pub(crate) fn run<'a>(
     presenter: &mut Presenter,
     commands: &mut Commands,
     draw: impl FnOnce(vk::CommandBuffer) -> Result<&'a Image>,
-) -> Result<bool> {
+) -> Result<Option<Duration>> {
     let Some(turn) = presenter.acquire()? else {
-        return Ok(false);
+        return Ok(None);
     };
+    let start = Instant::now();
     let result = commands.run_between(Some((turn.acquired, turn.drawn)), |buffer| {
         let picture = draw(buffer)?;
         presenter.copy(buffer, picture, &turn);
         Ok(())
     });
     match result {
-        Ok(()) => presenter.show(&turn).map(|()| true),
+        Ok(()) => {
+            let drawing = start.elapsed();
+            presenter.show(&turn).map(|()| Some(drawing))
+        }
         Err(error) => {
             presenter.give_up()?;
             Err(error)

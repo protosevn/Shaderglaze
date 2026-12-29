@@ -89,6 +89,13 @@ pub(crate) enum Uniform {
     FinalViewportSize,
     TextureSize(TextureRef),
     FrameCount,
+    /// Of the frame, if it is shown in several.
+    Part,
+    Parts,
+    /// 1 if the picture is for an HDR screen.
+    HdrMode,
+    /// How bright white is there.
+    BrightnessNits,
     /// Index into the preset's parameters.
     Parameter(usize),
     ConstantInt(i32),
@@ -109,11 +116,14 @@ impl Uniform {
             "OutputSize" => Self::OutputSize,
             "FinalViewportSize" => Self::FinalViewportSize,
             "FrameCount" => Self::FrameCount,
-            "FrameDirection" | "TotalSubFrames" | "CurrentSubFrame" => Self::ConstantInt(1),
-            "Rotation" | "HDRMode" | "ExpandGamut" => Self::ConstantInt(0),
+            "CurrentSubFrame" => Self::Part,
+            "TotalSubFrames" => Self::Parts,
+            "FrameDirection" => Self::ConstantInt(1),
+            "HDRMode" => Self::HdrMode,
+            "BrightnessNits" => Self::BrightnessNits,
+            "Rotation" | "ExpandGamut" => Self::ConstantInt(0),
             "FrameTimeDelta" => Self::ConstantInt(16_667),
             "OriginalFPS" => Self::ConstantFloat(60.0),
-            "BrightnessNits" => Self::ConstantFloat(200.0),
             "OriginalAspect" | "OriginalAspectRotated" => Self::OriginalAspect,
             _ => TextureRef::from_size_name(name, pass, preset)
                 .map_or(Self::Unknown, Self::TextureSize),

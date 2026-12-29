@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
-use glaze_render::{Context, Presenter};
+use glaze_render::{Context, Presenter, Size, Window};
 use x11rb::COPY_DEPTH_FROM_PARENT;
 use x11rb::connection::{Connection as _, RequestConnection as _};
 use x11rb::protocol::randr::{ConnectionExt as _, MonitorInfo};
@@ -21,26 +21,73 @@ use x11rb::protocol::xproto::{
 use x11rb::wrapper::ConnectionExt as _;
 use x11rb::xcb_ffi::XCBConnection;
 
-/// Which screen to cover, and how often it can show something new.
-#[derive(Debug, Clone, PartialEq)]
+use crate::above::Above;
+use crate::between::Named;
+
+/// What to cover, and how often to show something new.
+#[derive(Debug, Clone)]
 pub struct OverlayTarget {
     /// The name of its connector, such as `DP-1`.
     pub connector: Option<String>,
     /// Its position on the desktop, if the name is not known here.
     pub position: (i32, i32),
-    pub interval: Duration,
+    /// Refreshes of the screen per second.
+    pub refresh_rate: f64,
+    /// Draw on every n-th refresh only.
+    pub divisor: u32,
+    /// What it takes to show more than white, if that is possible.
+    pub hdr: Option<HdrTarget>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HdrTarget {
+    /// The window to lie on.
+    pub window: Named,
+    /// The pixels of the screen.
+    pub size: Size,
 }
 
 pub struct Overlay {
     pub presenter: Presenter,
-    pub interval: Duration,
-    // After the presenter, which uses it until it is dropped. Closing the
-    // connection also closes the window.
-    _connection: XCBConnection,
+    pub refresh_rate: f64,
+    pub divisor: u32,
+    // After the presenter, which uses it until it is dropped.
+    base: Base,
+}
+
+enum Base {
+    /// Closing the connection also closes the window.
+    X11 {
+        _connection: XCBConnection,
+    },
+    Wayland(Above),
 }
 
 impl Overlay {
-    pub fn open(context: &Arc<Context>, target: &OverlayTarget) -> Result<Self> {
+    pub fn open(context: &Arc<Context>, target: &OverlayTarget, hdr: bool) -> Result<Self> {
+        if let Some(place) = target.hdr.as_ref().filter(|_| hdr) {
+            match Self::open_hdr(context, target, place) {
+                Ok(overlay) => return Ok(overlay),
+                Err(error) => tracing::warn!("no HDR: {error:#}"),
+            }
+        }
+        Self::open_x11(context, target)
+    }
+
+    fn open_hdr(context: &Arc<Context>, target: &OverlayTarget, place: &HdrTarget) -> Result<Self> {
+        let above = Above::open(&place.window, target.connector.as_deref(), place.size)?;
+        // SAFETY: `Self` keeps the surface until after the presenter is gone.
+        let presenter = unsafe { Presenter::new(context, above.window(true)) }?;
+        tracing::debug!(?target, "opened an HDR overlay");
+        Ok(Self {
+            presenter,
+            refresh_rate: target.refresh_rate,
+            divisor: target.divisor,
+            base: Base::Wayland(above),
+        })
+    }
+
+    fn open_x11(context: &Arc<Context>, target: &OverlayTarget) -> Result<Self> {
         let (connection, screen) =
             XCBConnection::connect(None).context("there is no X11 server")?;
         let screen = &connection.setup().roots[screen];
@@ -109,14 +156,31 @@ impl Overlay {
 
         // SAFETY: the window was just created on this connection, and `Self`
         // keeps the connection until after the presenter is gone.
-        let presenter =
-            unsafe { Presenter::new(context, connection.get_raw_xcb_connection(), window) }?;
+        let presenter = unsafe {
+            let connection = connection.get_raw_xcb_connection();
+            Presenter::new(context, Window::X11 { connection, window })
+        }?;
         tracing::debug!(?target, size = ?presenter.size(), "opened an overlay");
         Ok(Self {
             presenter,
-            interval: target.interval,
-            _connection: connection,
+            refresh_rate: target.refresh_rate,
+            divisor: target.divisor,
+            base: Base::X11 {
+                _connection: connection,
+            },
         })
+    }
+}
+
+impl Overlay {
+    /// Whether it can no longer be seen.
+    pub fn is_lost(&self) -> bool {
+        matches!(&self.base, Base::Wayland(above) if above.is_lost())
+    }
+
+    /// The time between two refreshes of the screen.
+    pub fn refresh(&self) -> Duration {
+        Duration::from_secs_f64(1.0 / self.refresh_rate.max(1.0))
     }
 }
 
@@ -148,7 +212,9 @@ mod tests {
         OverlayTarget {
             connector: connector.map(str::to_owned),
             position,
-            interval: Duration::from_millis(16),
+            refresh_rate: 60.0,
+            divisor: 1,
+            hdr: None,
         }
     }
 

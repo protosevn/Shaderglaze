@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 use glaze_render::{Aspect, Crop, DisplayOptions, Zoom};
 
+use crate::hdr::Hdr;
+use crate::parts::Parts;
+
 pub const EXTENSION: &str = "sgp";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +31,8 @@ pub struct Profile {
     pub display: DisplayOptions,
     /// Draw on every n-th refresh of the screen.
     pub frame_divisor: u32,
+    pub parts: Parts,
+    pub hdr: Hdr,
     pub cursor: bool,
     /// Parameters that differ from the shader's defaults.
     pub parameters: Vec<(String, f32)>,
@@ -39,6 +44,8 @@ impl Default for Profile {
             shader: None,
             display: DisplayOptions::default(),
             frame_divisor: 1,
+            parts: Parts::Automatic,
+            hdr: Hdr::Automatic,
             cursor: true,
             parameters: Vec::new(),
         }
@@ -87,6 +94,10 @@ impl Profile {
                         profile.display.pixel_size = size;
                     }
                 }
+                "AutoPixelSize" => profile.display.automatic = on,
+                "Lines" => {
+                    profile.display.lines = value.parse().ok().filter(|&lines| lines > 0);
+                }
                 "AspectRatio" => {
                     if let Some(ratio) = number(value) {
                         profile.display.aspect = if ratio > 0.0 {
@@ -105,6 +116,24 @@ impl Profile {
                 "FrameSkip" => {
                     if let Ok(divisor) = value.parse() {
                         profile.frame_divisor = std::cmp::max(divisor, 1);
+                    }
+                }
+                "SubFrames" => {
+                    profile.parts = match value.parse() {
+                        Ok(count @ 1..) => Parts::Fixed(count),
+                        _ => Parts::Automatic,
+                    }
+                }
+                "Hdr" => {
+                    profile.hdr = match value {
+                        "On" => Hdr::On,
+                        "Off" => Hdr::Off,
+                        _ => Hdr::Automatic,
+                    }
+                }
+                "HdrWhite" => {
+                    if let Some(white) = number(value).filter(|w| *w > 0.0) {
+                        profile.display.white = white;
                     }
                 }
                 "FlipH" => profile.display.flip_horizontal = on,
@@ -162,6 +191,13 @@ impl Profile {
         let display = &self.display;
         line("ProfileVersion", &"1.1");
         line("PixelSize", &display.pixel_size);
+        // ShaderGlass does not have the next two, and skips them.
+        if display.automatic {
+            line("AutoPixelSize", &1);
+        }
+        if let Some(lines) = display.lines {
+            line("Lines", &lines);
+        }
         match display.aspect {
             // The names ShaderGlass gives its presets.
             Aspect::PixelRatio(0.9375) => line("AspectRatio", &"0.94"),
@@ -179,6 +215,18 @@ impl Profile {
             None => {}
         }
         line("FrameSkip", &self.frame_divisor);
+        // Not in ShaderGlass, either.
+        if let Parts::Fixed(count) = self.parts {
+            line("SubFrames", &count);
+        }
+        match self.hdr {
+            Hdr::Automatic => {}
+            Hdr::Off => line("Hdr", &"Off"),
+            Hdr::On => line("Hdr", &"On"),
+        }
+        if display.white != DisplayOptions::default().white {
+            line("HdrWhite", &display.white);
+        }
         match display.zoom {
             Zoom::Fit => line("OutputScale", &"Free"),
             Zoom::Fixed(scale) => line("OutputScale", &(scale * 100.0)),
@@ -287,12 +335,16 @@ Param-12-my-odd-name "1.0"
         let mut profile = Profile {
             shader: Some(ShaderRef::File("/shaders/a \"b\"/c.slangp".into())),
             frame_divisor: 2,
+            parts: Parts::Fixed(4),
+            hdr: Hdr::On,
             cursor: false,
             parameters: vec![("A".into(), 0.1), ("B".into(), -3.0)],
             ..Default::default()
         };
         profile.display.rotated = true;
         profile.display.crop.left = 7;
+        profile.display.lines = Some(216);
+        profile.display.automatic = true;
         for aspect in [
             Aspect::Stretch,
             Aspect::PixelRatio(1.2),
@@ -310,7 +362,7 @@ Param-12-my-odd-name "1.0"
 
     #[test]
     fn bad_values_keep_the_defaults() {
-        let text = "ProfileVersion \"1.0\"\nPixelSize \"x\"\nAspectRatio \"nan\"\nFrameSkip \"0\"";
+        let text = "ProfileVersion \"1.0\"\nPixelSize \"x\"\nLines \"0\"\nAspectRatio \"nan\"\nFrameSkip \"0\"";
         assert_eq!(Profile::parse(text).unwrap(), Profile::default());
     }
 

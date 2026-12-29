@@ -28,7 +28,8 @@ struct DebugMessenger {
 /// What it takes to show frames in a window of our own.
 pub(crate) struct PresentFunctions {
     pub surface: khr::surface::Instance,
-    pub xcb: khr::xcb_surface::Instance,
+    pub xcb: Option<khr::xcb_surface::Instance>,
+    pub wayland: Option<khr::wayland_surface::Instance>,
     pub swapchain: khr::swapchain::Device,
 }
 
@@ -37,7 +38,7 @@ pub struct Context {
     pub(crate) limits: vk::PhysicalDeviceLimits,
     pub(crate) memory_fd: Option<khr::external_memory_fd::Device>,
     pub(crate) drm_modifier: Option<ext::image_drm_format_modifier::Device>,
-    /// Absent if the driver cannot show frames in X11 windows.
+    /// Absent if the driver cannot show frames in windows at all.
     pub(crate) present: Option<PresentFunctions>,
     pub(crate) family: u32,
     pub(crate) physical: vk::PhysicalDevice,
@@ -62,8 +63,15 @@ const SHARING_EXTENSIONS: [&CStr; 4] = [
     ext::queue_family_foreign::NAME,
 ];
 
-/// Needed on top of [`khr::swapchain`] to draw to an X11 window directly.
-const SURFACE_EXTENSIONS: [&CStr; 2] = [khr::surface::NAME, khr::xcb_surface::NAME];
+/// What helps to draw to a window directly, next to [`khr::swapchain`]. The
+/// first one is needed for any of the others.
+const SURFACE_EXTENSIONS: [&CStr; 4] = [
+    khr::surface::NAME,
+    khr::xcb_surface::NAME,
+    khr::wayland_surface::NAME,
+    // For pictures brighter than white.
+    ext::swapchain_colorspace::NAME,
+];
 
 fn has_all(available: &[vk::ExtensionProperties], wanted: &[&CStr]) -> bool {
     wanted.iter().all(|wanted| {
@@ -92,11 +100,14 @@ impl Context {
             .collect();
         // SAFETY: no preconditions.
         let available = unsafe { entry.enumerate_instance_extension_properties(None) }?;
-        let can_present = has_all(&available, &SURFACE_EXTENSIONS);
+        let surfaces: Vec<_> = SURFACE_EXTENSIONS
+            .into_iter()
+            .filter(|name| has_all(&available, &[SURFACE_EXTENSIONS[0], name]))
+            .collect();
         let extensions: Vec<_> = validation
             .then_some(ext::debug_utils::NAME)
             .into_iter()
-            .chain(SURFACE_EXTENSIONS.into_iter().filter(|_| can_present))
+            .chain(surfaces.iter().copied())
             .map(CStr::as_ptr)
             .collect();
         let info = vk::InstanceCreateInfo::default()
@@ -107,7 +118,7 @@ impl Context {
         let instance = unsafe { entry.create_instance(&info, None) }
             .context("could not create a Vulkan instance")?;
 
-        match Self::with_instance(entry, instance.clone(), options, validation, can_present) {
+        match Self::with_instance(entry, instance.clone(), options, validation, &surfaces) {
             Ok(context) => Ok(Arc::new(context)),
             Err(error) => {
                 // SAFETY: nothing created from the instance survived the failure.
@@ -122,7 +133,7 @@ impl Context {
         instance: ash::Instance,
         options: &ContextOptions,
         validation: bool,
-        can_present: bool,
+        surfaces: &[&CStr],
     ) -> Result<Self> {
         let (physical, info) = pick_gpu(&instance, options.gpu.as_deref())?;
         // SAFETY: `physical` belongs to `instance` throughout this function.
@@ -141,7 +152,7 @@ impl Context {
             as u32;
 
         let can_share = has_all(&available, &SHARING_EXTENSIONS);
-        let can_present = can_present && has_all(&available, &[khr::swapchain::NAME]);
+        let can_present = !surfaces.is_empty() && has_all(&available, &[khr::swapchain::NAME]);
         let extensions: Vec<_> = SHARING_EXTENSIONS
             .into_iter()
             .filter(|_| can_share)
@@ -177,7 +188,12 @@ impl Context {
                 .then(|| ext::image_drm_format_modifier::Device::new(&instance, &device)),
             present: can_present.then(|| PresentFunctions {
                 surface: khr::surface::Instance::new(&entry, &instance),
-                xcb: khr::xcb_surface::Instance::new(&entry, &instance),
+                xcb: surfaces
+                    .contains(&khr::xcb_surface::NAME)
+                    .then(|| khr::xcb_surface::Instance::new(&entry, &instance)),
+                wayland: surfaces
+                    .contains(&khr::wayland_surface::NAME)
+                    .then(|| khr::wayland_surface::Instance::new(&entry, &instance)),
                 swapchain: khr::swapchain::Device::new(&instance, &device),
             }),
             device,

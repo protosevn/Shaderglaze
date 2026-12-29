@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use glaze_capture::{Capture, CaptureEvent, CaptureRequest, list_cameras};
 use glaze_render::{
-    Context, ContextOptions, DisplayOptions, PixelFormat, Rect, Renderer, SourceFrame, Target,
+    Context, ContextOptions, DisplayOptions, Moment, PixelFormat, Rect, Renderer, SourceFrame,
+    Target,
 };
 
 fn main() -> anyhow::Result<()> {
@@ -86,7 +87,12 @@ fn main() -> anyhow::Result<()> {
         anyhow::bail!("no frames arrived");
     };
     println!("{dmabufs} dmabufs, {copies} copies, {size:?}");
-    let drawn = renderer.render(size, &DisplayOptions::default(), 0, Target::Read)?;
+    let drawn = renderer.render(
+        size,
+        &DisplayOptions::default(),
+        Moment::whole(0),
+        Target::Read,
+    )?;
     let pixels = drawn.and_then(|d| d.pixels).expect("asked for pixels");
     pixels.to_rgba(Rect { x: 0, y: 0, size }).save(&output)?;
     println!("validation errors: {}", context.validation_errors());

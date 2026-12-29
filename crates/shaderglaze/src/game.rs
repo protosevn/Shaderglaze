@@ -1,17 +1,21 @@
 //! Starting games inside gamescope, which offers their picture to capture and
 //! hands them the mouse and keyboard its own window gets.
 
+use std::io::{BufRead as _, BufReader};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail};
 use glaze_render::Size;
 use gtk::{gio, glib};
 use gtk::{gio::prelude::*, glib::KeyFileFlags};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::appimage;
+use crate::between::{Named, Said};
 
 const GAMESCOPE: &str = "gamescope";
 const ENTRY: &str = "Desktop Entry";
@@ -35,6 +39,8 @@ pub struct Running {
     pub process: u32,
     /// Hears about it when the game has closed.
     pub closed: async_channel::Receiver<()>,
+    /// Gets its windows, if their handles were asked for.
+    pub windows: async_channel::Receiver<Named>,
 }
 
 impl Game {
@@ -56,10 +62,10 @@ impl Game {
     }
 
     /// Starts the game for a screen of this size, with its refresh rate in
-    /// hertz.
+    /// hertz. With `handles`, other windows can be put on top of its own.
     ///
     /// The game is not stopped with Shaderglaze, so nobody loses progress.
-    pub fn launch(&self, screen: Size, refresh: u32) -> Result<Running> {
+    pub fn launch(&self, screen: Size, refresh: u32, handles: bool) -> Result<Running> {
         if find_program(GAMESCOPE).is_none() {
             bail!(
                 "Games are started with gamescope, which is not installed. \
@@ -71,7 +77,16 @@ impl Game {
             // Gamescope would only show an empty screen for a moment.
             bail!("“{program}” is not a program that can be run.");
         }
-        let mut command = Command::new(GAMESCOPE);
+        let own = std::env::current_exe().ok().filter(|_| handles);
+        let mut command = match &own {
+            Some(own) => Command::new(own),
+            None => Command::new(GAMESCOPE),
+        };
+        let mut input = Stdio::null();
+        if own.is_some() {
+            command.args(["between", GAMESCOPE]).stdout(Stdio::piped());
+            input = Stdio::piped();
+        }
         command
             .arg("--fullscreen")
             // Otherwise the game is a layer of its own in gamescope's window,
@@ -82,7 +97,7 @@ impl Game {
             .args(["--nested-refresh", &refresh.to_string()])
             .arg("--")
             .args(&self.command)
-            .stdin(Stdio::null());
+            .stdin(input);
         if let Some(folder) = self.folder.as_ref().filter(|f| f.is_dir()) {
             command.current_dir(folder);
         }
@@ -94,20 +109,44 @@ impl Game {
         }
         tracing::info!(?command, "starting a game");
         let mut child = command.spawn().context("Could not start gamescope")?;
-        let process = child.id();
+        let mut process = child.id();
         let (sender, closed) = async_channel::bounded(1);
+        let (handles, windows) = async_channel::unbounded();
+        let input = child.stdin.take().map(|input| Arc::new(Mutex::new(input)));
+        let mut lines = child.stdout.take().map(|out| BufReader::new(out).lines());
+        if let Some(lines) = &mut lines {
+            let first = lines.next().and_then(Result::ok);
+            match first.as_deref().and_then(Said::parse) {
+                Some(Said::Process(id)) => process = id,
+                _ => bail!("Could not start gamescope."),
+            }
+        }
         // Without someone waiting for it, it would never quite go away.
         std::thread::Builder::new()
             .name("game".into())
-            .spawn(move || match child.wait() {
-                Ok(status) => {
-                    tracing::info!("the game has closed: {status}");
-                    // Nobody may be interested.
-                    let _ = sender.send_blocking(());
+            .spawn(move || {
+                for line in lines.into_iter().flatten().map_while(Result::ok) {
+                    if let Some(Said::Window(handle)) = Said::parse(&line)
+                        && let Some(input) = &input
+                    {
+                        tracing::debug!("the game has the window {handle}");
+                        let _ = handles.send_blocking(Named::new(handle, input.clone()));
+                    }
                 }
-                Err(error) => tracing::warn!("could not wait for the game: {error}"),
+                match child.wait() {
+                    Ok(status) => {
+                        tracing::info!("the game has closed: {status}");
+                        // Nobody may be interested.
+                        let _ = sender.send_blocking(());
+                    }
+                    Err(error) => tracing::warn!("could not wait for the game: {error}"),
+                }
             })?;
-        Ok(Running { process, closed })
+        Ok(Running {
+            process,
+            closed,
+            windows,
+        })
     }
 }
 

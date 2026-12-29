@@ -8,7 +8,9 @@ use gtk::prelude::*;
 use gtk::subclass::prelude::*;
 use gtk::{gdk, glib, graphene, gsk};
 
-type DrawRequest = Box<dyn Fn(Size)>;
+use crate::engine::Refresh;
+
+type DrawRequest = Box<dyn Fn(Size, Refresh)>;
 
 mod imp {
     use super::*;
@@ -21,7 +23,10 @@ mod imp {
         /// A request was made and not answered yet.
         pub waiting: Cell<bool>,
         pub divisor: Cell<u32>,
-        pub ticks: Cell<u32>,
+        /// Refreshes of the screen since the start, and when the last one is
+        /// expected, in microseconds.
+        pub refreshes: Cell<u64>,
+        pub expected: Cell<i64>,
         pub scale_watch: RefCell<Option<(gdk::Surface, glib::SignalHandlerId)>>,
     }
 
@@ -111,7 +116,7 @@ impl Default for Viewport {
 impl Viewport {
     /// `request` is called when a frame is wanted. It must be answered with
     /// one of the `show` functions or [`Self::unchanged`].
-    pub fn connect_request(&self, request: impl Fn(Size) + 'static) {
+    pub fn connect_request(&self, request: impl Fn(Size, Refresh) + 'static) {
         self.imp().request.replace(Some(Box::new(request)));
     }
 
@@ -139,17 +144,26 @@ impl Viewport {
         if imp.tick.borrow().is_some() {
             return;
         }
-        let tick = self.add_tick_callback(|widget, _| {
+        let tick = self.add_tick_callback(|widget, clock| {
             let imp = widget.imp();
-            let ticks = imp.ticks.get().wrapping_add(1);
-            imp.ticks.set(ticks);
-            if ticks % imp.divisor.get() == 0 && !imp.waiting.get() {
+            let (interval, expected) = clock.refresh_info(clock.frame_time());
+            let interval = interval.max(1);
+            // Some may have passed without a call.
+            let passed = (expected - imp.expected.replace(expected) + interval / 2) / interval;
+            let refreshes = imp.refreshes.get() + passed.max(1) as u64;
+            imp.refreshes.set(refreshes);
+            let divisor = imp.divisor.get();
+            if refreshes.is_multiple_of(divisor.into()) && !imp.waiting.get() {
                 let size = widget.device_size();
                 if !size.is_empty()
                     && let Some(request) = &*imp.request.borrow()
                 {
                     imp.waiting.set(true);
-                    request(size);
+                    let refresh = Refresh {
+                        count: refreshes / u64::from(divisor),
+                        rate: 1e6 / interval as f64 / f64::from(divisor),
+                    };
+                    request(size, refresh);
                 }
             }
             glib::ControlFlow::Continue

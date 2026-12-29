@@ -1,13 +1,17 @@
 //! Shaderglaze: real-time shader effects for Linux desktops.
 
+mod above;
 mod appimage;
+mod between;
 mod builtin;
 mod cli;
 mod download;
 mod engine;
 mod game;
+mod hdr;
 mod hotkeys;
 mod overlay;
+mod parts;
 mod profile;
 mod settings;
 mod ui;
@@ -30,6 +34,12 @@ fn main() -> ExitCode {
         .with_writer(std::io::stderr)
         .init();
     let cli = cli::Cli::parse();
+    if let Some(cli::Task::Between { command }) = &cli.command {
+        return between::run(command).unwrap_or_else(|error| {
+            eprintln!("shaderglaze: {error:#}");
+            ExitCode::FAILURE
+        });
+    }
     let settings = settings::Settings::load();
     let Some(task) = cli.command else {
         return ui::run(cli.window, settings);

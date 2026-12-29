@@ -8,7 +8,7 @@ use std::time::Duration;
 use adw::prelude::*;
 use gdk_wayland::WaylandToplevel;
 use glaze_capture::{Camera, CaptureRequest};
-use glaze_render::Size;
+use glaze_render::{DisplayOptions, PartUse, Size};
 use glaze_shader::Library;
 use gtk::{gdk, gio, glib};
 
@@ -19,11 +19,15 @@ use super::library::{self, LibraryPage};
 use super::parameters::ParametersPage;
 use super::preferences;
 use super::viewport::{Viewport, accepted_formats};
+use crate::above;
+use crate::between::Named;
 use crate::cli::{FileKind, WindowArgs, kind_of};
 use crate::engine::{Closed, Command, Engine, Event, Frame};
 use crate::game::{Game, Running};
+use crate::hdr::Hdr;
 use crate::hotkeys::{self, Hotkeys};
-use crate::overlay::OverlayTarget;
+use crate::overlay::{HdrTarget, OverlayTarget};
+use crate::parts::{Parts, Verdict};
 use crate::profile::{self, Profile, ShaderRef};
 use crate::settings::Settings;
 use crate::{APP_ID, builtin, download};
@@ -122,6 +126,8 @@ pub struct Window {
     resume_click_through: Cell<bool>,
     /// The game that was started here, by the process ID of its gamescope.
     game: Cell<Option<(u32, Launch)>>,
+    /// Its window, if other windows can be put on top of that.
+    game_window: RefCell<Option<Named>>,
     /// The game from the command line. This window closes along with it.
     companion: Cell<Option<u32>>,
     hide_timer: RefCell<Option<glib::SourceId>>,
@@ -255,9 +261,9 @@ impl Window {
             let viewport = Viewport::default();
             viewport.connect_request({
                 let weak = weak.clone();
-                move |window| {
+                move |window, refresh| {
                     if let Some(this) = weak.upgrade() {
-                        this.engine.send(Command::Draw { window });
+                        this.engine.send(Command::Draw { window, refresh });
                     }
                 }
             });
@@ -388,6 +394,7 @@ impl Window {
                 borrowed_fullscreen: Cell::new(false),
                 resume_click_through: Cell::new(false),
                 game: Cell::new(None),
+                game_window: RefCell::new(None),
                 companion: Cell::new(None),
                 hide_timer: RefCell::new(None),
                 downloading: Cell::new(false),
@@ -510,7 +517,14 @@ impl Window {
                 path,
                 parameters,
                 missing,
+                part_use,
             } => {
+                if part_use == PartUse::Needs && self.display_page.parts() == Parts::Automatic {
+                    let rate = refresh_rate(self.game_monitor().as_ref());
+                    if Parts::Automatic.count(part_use, rate) < 2 {
+                        self.toast("This shader only has an effect on screens with 120 Hz or more");
+                    }
+                }
                 if !missing.is_empty() {
                     self.toast(&format!(
                         "The shader lacks a texture: {}",
@@ -564,6 +578,19 @@ impl Window {
                     _ => {}
                 }
             }
+            Event::PartsChanged { count, trouble } => {
+                self.display_page.set_parts_in_use(count);
+                let reason = match trouble {
+                    None => return,
+                    Some(Verdict::SlowScreen) => "The desktop shows too few pictures",
+                    Some(_) => "The shader is too slow for this screen",
+                };
+                self.toast(&match count {
+                    0 | 1 => format!("{reason}, so in-between frames are off"),
+                    count => format!("{reason}, so there are only {count} in-between frames"),
+                });
+            }
+            Event::Measured(found) => self.display_page.set_found(found),
             Event::SourceClosed(reason) => {
                 let game = self.game.get();
                 if let Some((process, Launch::Asking)) = game {
@@ -594,6 +621,7 @@ impl Window {
             }
             Event::Snapshot(result) => self.save_snapshot(result),
             Event::OverlayOpened(result) => self.overlay_opened(result),
+            Event::HdrChanged(on) => self.display_page.set_hdr_in_use(on),
             Event::OverlayLost => {
                 self.set_click_through(false);
                 self.toast("Click-through stopped, because the picture could not be shown");
@@ -618,6 +646,7 @@ impl Window {
         self.content.set_visible_child(&self.welcome);
         self.update_state();
         self.game.set(None);
+        self.game_window.replace(None);
         if matches!(source, Source::Game(_)) {
             // It was on because of the game, and not because someone chose it.
             self.resume_click_through.set(false);
@@ -768,13 +797,21 @@ impl Window {
     }
 
     /// Starts a game and shows it as soon as it has a picture.
-    pub fn launch(&self, game: Game) -> Option<Running> {
+    pub fn launch(self: &Rc<Self>, game: Game) -> Option<Running> {
         let monitor = self.monitor();
         let size = monitor
             .as_ref()
             .map_or(Size::new(1920, 1080), size_in_pixels);
-        let refresh = (refresh_rate(monitor.as_ref()) / 1000.0).round() as u32;
-        let running = match game.launch(size, refresh) {
+        let refresh = refresh_rate(monitor.as_ref()).round() as u32;
+        // Some extra effort, which would be for nothing otherwise.
+        let handles = self.display_page.hdr() != Hdr::Off
+            && WidgetExt::display(&self.window)
+                .monitors()
+                .iter::<gdk::Monitor>()
+                .flatten()
+                .any(|m| is_hdr(&m));
+        self.game_window.replace(None);
+        let running = match game.launch(size, refresh, handles) {
             Ok(running) => running,
             Err(error) => {
                 self.report("Could Not Start the Game", &format!("{error:#}"));
@@ -782,6 +819,18 @@ impl Window {
             }
         };
         let process = running.process;
+        let windows = running.windows.clone();
+        glib::spawn_future_local(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            async move {
+                while let Ok(window) = windows.recv().await {
+                    if this.game.get().is_some_and(|(id, _)| id == process) {
+                        this.game_window.replace(Some(window));
+                    }
+                }
+            }
+        ));
         self.brief_toast(
             &format!("Starting {}…", glib::markup_escape_text(&game.name)),
             4,
@@ -1033,8 +1082,12 @@ impl Window {
     // ---- Profiles ----------------------------------------------------------
 
     fn apply_display(&self) {
+        self.display_page.describe_pixel_size();
         self.engine
             .send(Command::SetDisplay(self.display_page.options()));
+        self.engine
+            .send(Command::SetParts(self.display_page.parts()));
+        self.engine.send(Command::SetHdr(self.display_page.hdr()));
         self.viewport.set_divisor(self.display_page.frame_divisor());
         let cursor = self.display_page.cursor();
         if self.cursor.replace(cursor) != cursor && *self.source.borrow() == Source::Screen {
@@ -1081,6 +1134,8 @@ impl Window {
             shader,
             display: self.display_page.options(),
             frame_divisor: self.display_page.frame_divisor(),
+            parts: self.display_page.parts(),
+            hdr: self.display_page.hdr(),
             cursor: self.display_page.cursor(),
             parameters: self.parameters_page.overrides(),
         }
@@ -1520,13 +1575,17 @@ impl Window {
     fn overlay_target(&self) -> OverlayTarget {
         let monitor = self.game_monitor();
         let place = monitor.as_ref().map(gdk::Monitor::geometry);
-        // A little early, so that a frame is never late for its refresh.
-        let interval =
-            980.0 / refresh_rate(monitor.as_ref()) * f64::from(self.display_page.frame_divisor());
+        let window = self.game_window.borrow().clone();
+        let hdr = window.zip(monitor.as_ref().filter(|m| is_hdr(m)));
         OverlayTarget {
+            hdr: hdr.map(|(window, monitor)| HdrTarget {
+                window,
+                size: size_in_pixels(monitor),
+            }),
+            refresh_rate: refresh_rate(monitor.as_ref()),
+            divisor: self.display_page.frame_divisor(),
             connector: monitor.and_then(|m| m.connector()).map(Into::into),
             position: place.map_or((0, 0), |p| (p.x(), p.y())),
-            interval: Duration::from_secs_f64(interval),
         }
     }
 
@@ -2027,6 +2086,16 @@ fn source_button(header: &adw::HeaderBar) -> Option<gtk::MenuButton> {
     search(header.upcast_ref())
 }
 
+/// Whether the screen is in HDR mode.
+fn is_hdr(monitor: &gdk::Monitor) -> bool {
+    let Some(connector) = monitor.connector() else {
+        return false;
+    };
+    let light = above::screen_light(&connector);
+    tracing::debug!("{connector}: {light:?}");
+    light.is_ok_and(|light| light.hdr)
+}
+
 fn size_in_pixels(monitor: &gdk::Monitor) -> Size {
     let place = monitor.geometry();
     let pixels = |length: i32| (f64::from(length) * monitor.scale()).round() as u32;
@@ -2034,9 +2103,10 @@ fn size_in_pixels(monitor: &gdk::Monitor) -> Size {
 }
 
 /// In thousandths of a hertz.
+/// Refreshes per second.
 fn refresh_rate(monitor: Option<&gdk::Monitor>) -> f64 {
     let rate = monitor.map(gdk::Monitor::refresh_rate);
-    f64::from(rate.filter(|rate| *rate > 0).unwrap_or(60_000))
+    f64::from(rate.filter(|rate| *rate > 0).unwrap_or(60_000)) / 1000.0
 }
 
 async fn find_cameras() -> Vec<Camera> {
@@ -2054,6 +2124,10 @@ fn first_profile() -> Profile {
             category: builtin::CATEGORY.into(),
             name: builtin::DEFAULT.into(),
         }),
+        display: DisplayOptions {
+            automatic: true,
+            ..Default::default()
+        },
         ..Default::default()
     }
 }

@@ -14,6 +14,7 @@ use rayon::prelude::*;
 
 use crate::context::Context;
 use crate::geometry::{Rect, Size};
+use crate::output::HDR_FORMAT;
 use crate::resource::{Buffer, Commands, FIRST_LEVEL, Image, Sampler, extent, mip_levels};
 use crate::stages::{PipelineInfo, QUAD_STRIDE, begin_rendering, create_pipeline};
 use crate::uniforms::{TextureRef, Uniform, Value, write};
@@ -41,6 +42,71 @@ const MVP: [f32; 16] = [
 const BOTH_STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
     vk::ShaderStageFlags::VERTEX.as_raw() | vk::ShaderStageFlags::FRAGMENT.as_raw(),
 );
+
+/// Which frame a picture is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Moment {
+    /// Counts the frames of the source, or would, if it had 60 per second.
+    pub frame: u32,
+    /// Faster screens can show each frame in several parts, for example to
+    /// follow the beam of a CRT down the screen. The first part is 1.
+    pub part: u32,
+    pub parts: u32,
+}
+
+impl Moment {
+    pub const fn whole(frame: u32) -> Self {
+        Self {
+            frame,
+            part: 1,
+            parts: 1,
+        }
+    }
+}
+
+/// What a shader does with the parts of a [`Moment`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PartUse {
+    #[default]
+    Ignores,
+    /// It can work with them, but was made for whole frames as well.
+    Reads,
+    /// It does nothing without them.
+    Needs,
+}
+
+/// What a picture is for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Light {
+    /// An HDR screen, which can show more than white.
+    pub hdr: bool,
+    /// How bright white is, in candela per square metre.
+    pub white: f32,
+}
+
+/// What the numbers in a picture stand for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Encoding {
+    /// Shares of white, as screens always got them.
+    Srgb,
+    /// Absolute brightness and more colours, known as HDR10.
+    Pq,
+}
+
+/// How a shader makes pictures for HDR screens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HdrUse {
+    #[default]
+    Never,
+    /// Whenever this parameter is on.
+    Switched(usize),
+    /// When it is told that the screen can show them.
+    Told,
+    Always,
+}
+
+/// Parameters of the libretro collection that turn it on and off.
+const HDR_SWITCHES: [&str; 2] = ["hcrt_hdr", "EnableHDR"];
 
 /// A preset with everything read from disk, ready to be put on a GPU.
 #[derive(Clone)]
@@ -194,6 +260,8 @@ pub struct FilterChain {
     values: Vec<f32>,
     viewport: Size,
     animated: bool,
+    part_use: PartUse,
+    hdr_use: HdrUse,
     _descriptors: Option<DescriptorPool>,
     context: Arc<Context>,
 }
@@ -235,6 +303,8 @@ impl FilterChain {
             parameters: preset.parameters.clone(),
             viewport: Size::default(),
             animated: false,
+            part_use: part_use(preset),
+            hdr_use: hdr_use(preset),
             _descriptors: None,
             context: context.clone(),
         };
@@ -334,6 +404,26 @@ impl FilterChain {
         self.animated
     }
 
+    pub fn part_use(&self) -> PartUse {
+        self.part_use
+    }
+
+    /// Whether it has something to show on HDR screens, as it is set now.
+    pub fn wants_hdr(&self) -> bool {
+        self.encoding(true) == Encoding::Pq
+    }
+
+    /// What its pictures consist of.
+    pub(crate) fn encoding(&self, hdr: bool) -> Encoding {
+        let pq = match self.hdr_use {
+            HdrUse::Never => false,
+            HdrUse::Switched(index) => hdr && self.values[index] >= 1.0,
+            HdrUse::Told => hdr,
+            HdrUse::Always => true,
+        };
+        if pq { Encoding::Pq } else { Encoding::Srgb }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.passes.is_empty()
     }
@@ -404,10 +494,16 @@ impl FilterChain {
         Image::new(&self.context, size, format, mips, usage)
     }
 
-    /// Moves history and feedback on by one frame, and returns the image the
-    /// new input goes in.
-    pub(crate) fn advance(&mut self, commands: vk::CommandBuffer) -> Result<&Image> {
-        self.history.rotate_right(1);
+    /// Moves history and feedback on, and returns the image the new input goes
+    /// in. The parts of a frame share one input.
+    pub(crate) fn advance(
+        &mut self,
+        commands: vk::CommandBuffer,
+        moment: Moment,
+    ) -> Result<&Image> {
+        if moment.part <= 1 {
+            self.history.rotate_right(1);
+        }
         for images in &mut self.images {
             if images.keep_feedback {
                 std::mem::swap(&mut images.output, &mut images.feedback);
@@ -428,13 +524,18 @@ impl FilterChain {
     }
 
     /// Runs every pass. The input must have been drawn already.
-    pub(crate) fn run(&mut self, commands: vk::CommandBuffer, frame_count: u32) -> Result<()> {
+    pub(crate) fn run(
+        &mut self,
+        commands: vk::CommandBuffer,
+        moment: Moment,
+        light: Light,
+    ) -> Result<()> {
         self.history
             .front()
             .ok_or_else(|| anyhow!("the chain has no size yet"))?
             .finish(commands);
         for index in 0..self.passes.len() {
-            self.write_uniforms(index, frame_count)?;
+            self.write_uniforms(index, moment, light)?;
             self.write_textures(index)?;
             self.draw(commands, index)?;
         }
@@ -461,7 +562,7 @@ impl FilterChain {
         .ok_or_else(|| anyhow!("{texture:?} is not available in pass {pass}"))
     }
 
-    fn write_uniforms(&mut self, index: usize, frame_count: u32) -> Result<()> {
+    fn write_uniforms(&mut self, index: usize, moment: Moment, light: Light) -> Result<()> {
         let output = self.image(TextureRef::Output(index), index)?.size;
         let original = self.image(TextureRef::History(0), index)?.size;
         let values = self.passes[index]
@@ -481,7 +582,15 @@ impl FilterChain {
                     Uniform::TextureSize(texture) => self.image(texture, index)?.size.into(),
                     Uniform::FrameCount => {
                         let modulo = self.passes[index].frame_count_mod;
-                        Value::Int(frame_count.checked_rem(modulo).unwrap_or(frame_count) as i32)
+                        let frame = moment.frame;
+                        Value::Int(frame.checked_rem(modulo).unwrap_or(frame) as i32)
+                    }
+                    Uniform::Part => Value::Int(moment.part as i32),
+                    Uniform::Parts => Value::Int(moment.parts as i32),
+                    Uniform::HdrMode => Value::Int(light.hdr.into()),
+                    Uniform::BrightnessNits => Value::Float(light.white),
+                    Uniform::Parameter(n) if self.hdr_use == HdrUse::Switched(n) && !light.hdr => {
+                        Value::Float(0.0)
                     }
                     Uniform::Parameter(n) => Value::Float(self.values[n]),
                     Uniform::ConstantInt(v) => Value::Int(v),
@@ -588,6 +697,51 @@ impl FilterChain {
         }
         target.finish(commands);
         Ok(())
+    }
+}
+
+fn part_use(preset: &CompiledPreset) -> PartUse {
+    let reads = |pass: &CompiledPass| {
+        let names = ["CurrentSubFrame", "TotalSubFrames"];
+        let mut members = pass.reflection.members();
+        members.any(|m| m.used && names.contains(&m.name.as_str()))
+    };
+    // Nothing in a shader tells whether it depends on them, but the libretro
+    // collection keeps those that do in one place.
+    let made_for_them = |pass: &CompiledPass| {
+        pass.config
+            .path
+            .components()
+            .any(|c| c.as_os_str() == "subframe-bfi")
+    };
+    let mut readers = preset.passes.iter().filter(|p| reads(p)).peekable();
+    if readers.peek().is_none() {
+        PartUse::Ignores
+    } else if readers.any(made_for_them) {
+        PartUse::Needs
+    } else {
+        PartUse::Reads
+    }
+}
+
+fn hdr_use(preset: &CompiledPreset) -> HdrUse {
+    let Some(last) = preset.passes.last() else {
+        return HdrUse::Never;
+    };
+    if last
+        .reflection
+        .members()
+        .any(|m| m.used && m.name == "HDRMode")
+    {
+        return HdrUse::Told;
+    }
+    if pass_format(last) != HDR_FORMAT {
+        return HdrUse::Never;
+    }
+    let is_switch = |p: &Parameter| HDR_SWITCHES.contains(&p.name.as_str());
+    match preset.parameters.iter().position(is_switch) {
+        Some(index) => HdrUse::Switched(index),
+        None => HdrUse::Always,
     }
 }
 
@@ -740,6 +894,9 @@ fn pass_formats(preset: &CompiledPreset) -> Vec<vk::Format> {
             // The last pass writes display values. Encoding them as sRGB would
             // apply gamma a second time, as the specification points out.
             let is_final = index == last && pass.config.scale.is_none();
+            if is_final && hdr_use(preset) != HdrUse::Never {
+                return HDR_FORMAT;
+            }
             if is_final || (index == last && format == vk::Format::R8G8B8A8_SRGB) {
                 vk::Format::R8G8B8A8_UNORM
             } else {

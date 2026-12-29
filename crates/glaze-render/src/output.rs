@@ -13,6 +13,8 @@ use crate::geometry::Size;
 use crate::resource::{Image, image_info};
 
 pub(crate) const OUTPUT_FORMAT: vk::Format = vk::Format::B8G8R8A8_UNORM;
+/// For pictures brighter than white, whose steps would be visible with less.
+pub(crate) const HDR_FORMAT: vk::Format = vk::Format::A2B10G10R10_UNORM_PACK32;
 
 const USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
     vk::ImageUsageFlags::COLOR_ATTACHMENT.as_raw() | vk::ImageUsageFlags::TRANSFER_SRC.as_raw(),
@@ -95,10 +97,22 @@ pub(crate) struct OutputPool {
     /// Layouts both sides can handle; empty if frames cannot be shared.
     modifiers: Vec<u64>,
     fourcc: u32,
+    format: vk::Format,
     context: Arc<Context>,
 }
 
 impl OutputPool {
+    /// Images that stay here.
+    pub fn private(context: &Arc<Context>, format: vk::Format) -> Self {
+        Self {
+            entries: Vec::new(),
+            modifiers: Vec::new(),
+            fourcc: 0,
+            format,
+            context: context.clone(),
+        }
+    }
+
     pub fn new(context: &Arc<Context>, accepted: &[FormatModifier]) -> Self {
         let ours = modifiers_for(
             context,
@@ -135,6 +149,7 @@ impl OutputPool {
             entries: Vec::new(),
             modifiers,
             fourcc,
+            format: OUTPUT_FORMAT,
             context: context.clone(),
         }
     }
@@ -163,7 +178,7 @@ impl OutputPool {
             }
         } else {
             Entry {
-                image: Image::new(&self.context, size, OUTPUT_FORMAT, 1, USAGE)?,
+                image: Image::new(&self.context, size, self.format, 1, USAGE)?,
                 slot: None,
             }
         };

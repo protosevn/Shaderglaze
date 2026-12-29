@@ -1,4 +1,5 @@
-//! The renderer's own two draws: preparing the input and placing the result.
+//! The renderer's own draws: preparing the input, placing the result, and
+//! looking for the edges of enlarged pixels.
 
 use std::sync::Arc;
 
@@ -6,8 +7,10 @@ use anyhow::Result;
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 
+use crate::chain::{Encoding, Light};
 use crate::context::Context;
 use crate::geometry::{DisplayOptions, Geometry, Rect, Size};
+use crate::output::{HDR_FORMAT, OUTPUT_FORMAT};
 use crate::resource::{Image, Sampler};
 
 /// One triangle that covers the whole viewport.
@@ -23,6 +26,7 @@ const INPUT: &str = "#version 450
 layout(set = 0, binding = 0) uniform sampler2D captured;
 layout(push_constant) uniform Push {
     ivec4 content;
+    vec4 grid;
     vec2 target;
     ivec2 flip;
     int turned;
@@ -34,7 +38,7 @@ void main() {
     uv = mix(uv, 1.0 - uv, vec2(push.flip));
     // With an even pixel size the centre falls exactly between two captured
     // pixels. The bias makes sure every row and column picks the same side.
-    ivec2 at = ivec2(floor(uv * vec2(push.content.zw) - 0.01));
+    ivec2 at = ivec2(floor(mix(push.grid.xy, push.grid.zw, uv) - 0.01));
     at = push.content.xy + clamp(at, ivec2(0), push.content.zw - 1);
     color = vec4(texelFetch(captured, at, 0).rgb, 1.0);
 }
@@ -46,19 +50,77 @@ layout(push_constant) uniform Push {
     vec2 origin;
     vec2 size;
     int turned;
+    int change;
+    float white;
 } push;
 layout(location = 0) out vec4 color;
+
+const mat3 TO_BT2020 = mat3(
+    0.6274, 0.0691, 0.0164,
+    0.3293, 0.9195, 0.0880,
+    0.0433, 0.0114, 0.8956);
+const vec3 C = vec3(0.8359375, 18.8515625, 18.6875);
+const vec2 M = vec2(0.1593017578125, 78.84375);
+
+vec3 to_pq(vec3 srgb) {
+    vec3 light = TO_BT2020 * pow(srgb, vec3(2.2)) * push.white / 10000.0;
+    vec3 y = pow(light, vec3(M.x));
+    return pow((C.x + C.y * y) / (1.0 + C.z * y), vec3(M.y));
+}
+
+vec3 from_pq(vec3 pq) {
+    vec3 y = pow(pq, vec3(1.0 / M.y));
+    vec3 light = pow(max(y - C.x, 0.0) / (C.y - C.z * y), vec3(1.0 / M.x));
+    vec3 srgb = inverse(TO_BT2020) * light * 10000.0 / push.white;
+    return pow(clamp(srgb, 0.0, 1.0), vec3(1.0 / 2.2));
+}
+
 void main() {
     vec2 uv = (gl_FragCoord.xy - push.origin) / push.size;
     if (push.turned != 0) uv = vec2(1.0 - uv.y, uv.x);
-    color = vec4(textureLod(picture, uv, 0.0).rgb, 1.0);
+    vec3 value = textureLod(picture, uv, 0.0).rgb;
+    if (push.change == 1) value = to_pq(clamp(value, 0.0, 1.0));
+    if (push.change == 2) value = from_pq(clamp(value, 0.0, 1.0));
+    color = vec4(value, 1.0);
 }
 ";
+
+/// Compares each column (above) and row (below) with the one before it, in as
+/// many places as fit into a byte.
+const CHANGES: &str = "#version 450
+layout(set = 0, binding = 0) uniform sampler2D captured;
+layout(push_constant) uniform Push {
+    ivec4 content;
+} push;
+layout(location = 0) out vec4 count;
+void main() {
+    int at = int(gl_FragCoord.x);
+    bool row = gl_FragCoord.y > 1.0;
+    ivec2 size = row ? push.content.wz : push.content.zw;
+    int changes = 0;
+    if (at > 0 && at < size.x) {
+        ivec2 back = row ? ivec2(0, 1) : ivec2(1, 0);
+        for (int i = 0; i < 255; i++) {
+            int along = (2 * i + 1) * size.y / 510;
+            ivec2 here = push.content.xy + (row ? ivec2(along, at) : ivec2(at, along));
+            vec3 change = texelFetch(captured, here, 0).rgb
+                - texelFetch(captured, here - back, 0).rgb;
+            changes += int(any(greaterThan(abs(change), vec3(1.5 / 255.0))));
+        }
+    }
+    count = vec4(float(changes) / 255.0);
+}
+";
+
+/// One byte per pixel, which every GPU can draw to.
+pub(crate) const CHANGES_FORMAT: vk::Format = vk::Format::R8_UNORM;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct InputPush {
     content: [i32; 4],
+    /// Left, top, right and bottom of the emulated pixels.
+    grid: [f32; 4],
     target: [f32; 2],
     flip: [i32; 2],
     turned: i32,
@@ -70,17 +132,33 @@ struct CompositePush {
     origin: [f32; 2],
     size: [f32; 2],
     turned: i32,
+    /// 1 to make it HDR, 2 to make it SDR.
+    change: i32,
+    white: f32,
+}
+
+/// How the picture that a shader made goes to the screen.
+#[derive(Clone, Copy)]
+pub(crate) struct Finish {
+    pub rotated: bool,
+    /// Smooth it, if it has another size.
+    pub filter: bool,
+    pub encoding: Encoding,
+    pub light: Light,
 }
 
 pub(crate) struct Stages {
     input: Stage,
     composite: Stage,
+    composite_hdr: Stage,
+    changes: Stage,
     nearest: Sampler,
     linear: Sampler,
 }
 
 impl Stages {
-    pub fn new(context: &Arc<Context>, output: vk::Format) -> Result<Self> {
+    pub fn new(context: &Arc<Context>) -> Result<Self> {
+        let composite = |format| Stage::new(context, COMPOSITE, format, size_of::<CompositePush>());
         let edge = vk::SamplerAddressMode::CLAMP_TO_EDGE;
         Ok(Self {
             input: Stage::new(
@@ -89,7 +167,9 @@ impl Stages {
                 crate::chain::ORIGINAL_FORMAT,
                 size_of::<InputPush>(),
             )?,
-            composite: Stage::new(context, COMPOSITE, output, size_of::<CompositePush>())?,
+            composite: composite(OUTPUT_FORMAT)?,
+            composite_hdr: composite(HDR_FORMAT)?,
+            changes: Stage::new(context, CHANGES, CHANGES_FORMAT, size_of::<[i32; 4]>())?,
             nearest: Sampler::new(context, false, false, edge)?,
             linear: Sampler::new(context, true, false, edge)?,
         })
@@ -103,13 +183,13 @@ impl Stages {
         geometry: &Geometry,
         options: &DisplayOptions,
     ) {
-        let content = geometry.content;
         let push = InputPush {
-            content: [
-                content.x,
-                content.y,
-                content.size.width as i32,
-                content.size.height as i32,
+            content: corners(geometry.content),
+            grid: [
+                geometry.columns.start,
+                geometry.rows.start,
+                geometry.columns.end,
+                geometry.rows.end,
             ],
             target: [original.size.width as f32, original.size.height as f32],
             flip: [
@@ -133,28 +213,63 @@ impl Stages {
         );
     }
 
+    /// `target` is two pixels high, and as long as the longer side of the
+    /// content.
+    pub fn draw_changes(
+        &self,
+        commands: vk::CommandBuffer,
+        captured: &Image,
+        content: Rect,
+        target: &Image,
+    ) {
+        let area = Rect {
+            x: 0,
+            y: 0,
+            size: target.size,
+        };
+        self.changes.draw(
+            commands,
+            captured,
+            &self.nearest,
+            target,
+            area,
+            bytemuck::bytes_of(&corners(content)),
+        );
+    }
+
     pub fn draw_composite(
         &self,
         commands: vk::CommandBuffer,
         picture: &Image,
         output: &Image,
         geometry: &Geometry,
-        rotated: bool,
-        filter: bool,
+        finish: Finish,
     ) {
+        let light = finish.light;
         let placement = geometry.placement;
         let push = CompositePush {
             origin: [placement.x as f32, placement.y as f32],
             size: [placement.size.width as f32, placement.size.height as f32],
-            turned: i32::from(rotated),
+            turned: i32::from(finish.rotated),
+            change: match (finish.encoding, light.hdr) {
+                (Encoding::Srgb, true) => 1,
+                (Encoding::Pq, false) => 2,
+                _ => 0,
+            },
+            white: light.white,
         };
         // Usually an exact copy, which nearest keeps exact.
-        let sampler = if filter && picture.size != geometry.chain_viewport {
+        let sampler = if finish.filter && picture.size != geometry.chain_viewport {
             &self.linear
         } else {
             &self.nearest
         };
-        self.composite.draw(
+        let stage = if light.hdr {
+            &self.composite_hdr
+        } else {
+            &self.composite
+        };
+        stage.draw(
             commands,
             picture,
             sampler,
@@ -163,6 +278,12 @@ impl Stages {
             bytemuck::bytes_of(&push),
         );
     }
+}
+
+/// A position and a size, for a shader.
+fn corners(area: Rect) -> [i32; 4] {
+    let Size { width, height } = area.size;
+    [area.x, area.y, width as i32, height as i32]
 }
 
 /// A pipeline that reads one image and writes another.

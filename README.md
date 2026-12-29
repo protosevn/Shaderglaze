@@ -72,11 +72,23 @@ and puts it into `target/appimage`.
 
 Pick a source from the welcome page or the **Source** menu, then a shader from
 the sidebar. **Parameters** has the shader's own settings, and **Display** has
-pixel size, pixel shape, zoom, frame rate, orientation and cropping.
+pixel size, pixel shape, zoom, frame rate, in-between frames, HDR, orientation and
+cropping.
 
 *Pixel size* matters most. Shaders for old hardware expect the small picture that
-hardware made, so if a game is shown at three times its original size, set the
-pixel size to 3×.
+hardware made, and not the enlarged one on your screen. With **Automatic**,
+Shaderglaze measures in the picture how large the game's pixels are, in both
+directions, and follows when the game changes its resolution.
+
+It can only do that if the pixels have sharp edges. So turn off smoothing (also
+called bilinear filtering) in the game or emulator, and capture its window rather
+than a screen full of other things. For everything else, choose a size yourself:
+3× if the game is shown at three times its original size.
+
+Many games were not made of square pixels, and are stretched to 4:3. If you chose
+a size and see faint lines across the picture at regular intervals, it fits the
+width but not the height. Set **Original height** to the number of lines that the
+game has, often 240, 224, 216 or 200.
 
 Five shaders are built in. **Download** in the sidebar fetches the
 [libretro collection](https://github.com/libretro/slang-shaders), which has over
@@ -145,6 +157,39 @@ turn click-through on.
   goes fullscreen instead, and you have to press `Alt+Space` and choose **Always
   on Top** yourself.
 
+### Fast screens
+
+A CRT draws each picture from top to bottom with a beam, and any spot is dark most
+of the time. That is why motion looks so clear on one. The shaders in
+`subframe-bfi` imitate this, such as the
+[beam simulator by Blur Busters](https://blurbusters.com/crt-simulation-in-a-gpu-shader-looks-better-than-bfi/),
+and need several pictures for each one of the game: at least two, so a screen with
+120 Hz, and better four or more.
+
+With **In-between frames** on **Automatic**, they get as many as fit between the 60
+pictures per second of a game, which are six at 360 Hz. If your graphics card cannot
+keep up, there are fewer.
+
+These shaders flicker by design. Do not use them if you are sensitive to that.
+
+### HDR
+
+Some shaders use the brightness of HDR screens to make up for the light that masks,
+scanlines and beams take away, even though the game itself is not HDR. Sony Megatron
+is one, in the folder `hdr`. This works if
+
+- the screen is in HDR mode, in the settings of the desktop,
+- the game was launched from Shaderglaze, in the menu or with `--launch`,
+- click-through is on, which it is after launching a game.
+
+Then **Automatic** uses HDR for shaders that were made for it. **On** uses it for all
+of them, and **HDR brightness** sets how bright white is. Shaders often have settings
+of their own for this in **Parameters**: enter what your screen can do as peak
+luminance.
+
+Everywhere else, such as in the window and in snapshots, those shaders make an
+ordinary picture.
+
 ### Command line
 
 ```sh
@@ -168,8 +213,8 @@ shaderglaze check my-shaders/                 # compile everything in a folder
   Capture a window instead, or put Shaderglaze on another screen.
 - **Always on top only with click-through.** For the window itself, most desktops
   offer it in the window menu.
-- **No HDR**, and no shaders that need several sub-frames per refresh, such as
-  black frame insertion.
+- **HDR only for games launched from Shaderglaze.** See [HDR](#hdr). The brightness
+  of HDR games is not captured.
 - **Click-through always fills a screen.** See
   [Playing through the shader](#playing-through-the-shader).
 
@@ -192,12 +237,10 @@ cargo run --release -p glaze-render --example library -- path/to/slang-shaders
 
 The second command renders every preset in a folder, with the Vulkan validation
 layer, and lists those that fail. All 2,692 in the libretro collection load, and
-the validation layer has no complaints. Three of them stay black:
+the validation layer has no complaints. Two of them stay black:
 
 - `ntsc/ntsc-xot` reads outside its own arrays, which gives a different result on
   every GPU.
-- `subframe-bfi/120hz-safe-BFI` blanks every other refresh of a 120 Hz screen.
-  Shaderglaze draws each picture once, so only the blank half is left.
 - `crt-super-xbr` in the folder `bezel/Mega_Bezel/shaders` is a part of Mega
   Bezel, and needs the rest of it.
 

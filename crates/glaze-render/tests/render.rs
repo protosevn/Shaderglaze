@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use glaze_render::{
-    Aspect, Context, ContextOptions, Crop, DisplayOptions, FilterChain, FormatModifier,
-    PixelFormat, PixelFrame, Pixels, PreparedPreset, Rect, Renderer, Size, SourceFrame, Target,
-    Zoom,
+    Aspect, Context, ContextOptions, Crop, DisplayOptions, FilterChain, FormatModifier, Moment,
+    PartUse, PixelFormat, PixelFrame, Pixels, PreparedPreset, Rect, Renderer, Size, SourceFrame,
+    Target, Tracker, Zoom,
 };
 
 const HEADER: &str = "#version 450
@@ -104,7 +104,7 @@ impl Bench {
             .render(
                 Size::new(width, height),
                 &self.options,
-                self.frame,
+                Moment::whole(self.frame),
                 Target::Read,
             )
             .unwrap()
@@ -230,6 +230,56 @@ fn pixel_size_recovers_enlarged_pixels() {
             }
         }
     }
+}
+
+#[test]
+fn finds_enlarged_pixels_by_itself() {
+    let Some(mut b) = Bench::new("automatic") else {
+        return;
+    };
+    // Like a game: neighbours are often, but not always, different.
+    let game = |x: u32, y: u32| {
+        [
+            (x / 3 * 40) as u8,
+            (y / 2 * 30) as u8,
+            (x * y % 7 * 9) as u8,
+        ]
+    };
+    b.options.automatic = true;
+    b.options.aspect = Aspect::Stretch;
+    let mut tracker = Tracker::default();
+    for (width, height) in [(320, 216), (256, 240), (320, 240), (640, 480), (320, 216)] {
+        // As 4:3 in the middle of a wide screen, not smoothed.
+        let shown =
+            |x: u32, y: u32| (x * 2 + 1) * width / 3840 + 1000 * ((y * 2 + 1) * height / 2880);
+        b.load(2560, 1440, |x, y| match x.checked_sub(320) {
+            Some(x) if x < 1920 => game(shown(x, y) % 1000, shown(x, y) / 1000),
+            _ => [0; 3],
+        });
+        let changes = b.renderer.measure(&b.options).unwrap().unwrap();
+        let found = tracker.update(&changes);
+        let name = format!("{width}×{height}: {found:?}");
+        b.renderer.set_found(found);
+        // One screen pixel for each of the game's, and its bars.
+        let columns = (2560.0 * width as f32 / 1920.0 / 2.0).round() as u32 * 2;
+        let out = b.draw(columns, height);
+        let bar = (columns - width) / 2;
+        for y in 0..height {
+            for x in 0..width {
+                assert_eq!(at(&out, bar + x, y), game(x, y), "{x},{y} of {name}");
+            }
+        }
+    }
+    // With smooth pictures there is nothing to find.
+    b.load(2560, 1440, |x, y| {
+        [
+            (x / 10) as u8,
+            (y / 6) as u8,
+            ((x * 7 + y * 13) % 251) as u8,
+        ]
+    });
+    let changes = b.renderer.measure(&b.options).unwrap().unwrap();
+    assert_eq!(Tracker::default().update(&changes), None);
 }
 
 #[test]
@@ -444,7 +494,7 @@ fn unsized_wrong_and_hostile_input_is_refused() {
     let options = DisplayOptions::default();
     let none = b
         .renderer
-        .render(Size::new(0, 9), &options, 0, Target::Read);
+        .render(Size::new(0, 9), &options, Moment::whole(0), Target::Read);
     assert!(none.unwrap().is_none());
 }
 
@@ -468,7 +518,12 @@ fn exported_frames_are_recycled_only_once_released() {
     loop {
         let drawn = b
             .renderer
-            .render(Size::new(16, 12), &options, 0, Target::Export)
+            .render(
+                Size::new(16, 12),
+                &options,
+                Moment::whole(0),
+                Target::Export,
+            )
             .unwrap();
         match drawn {
             Some(drawn) => held.push(drawn.frame.unwrap()),
@@ -481,7 +536,12 @@ fn exported_frames_are_recycled_only_once_released() {
     held.pop();
     let again = b
         .renderer
-        .render(Size::new(16, 12), &options, 0, Target::ExportAndRead)
+        .render(
+            Size::new(16, 12),
+            &options,
+            Moment::whole(0),
+            Target::ExportAndRead,
+        )
         .unwrap()
         .unwrap();
     assert!(again.frame.is_some());
@@ -513,7 +573,7 @@ fn a_frame_shared_by_another_renderer_can_be_captured() {
         .render(
             Size::new(64, 48),
             &DisplayOptions::default(),
-            0,
+            Moment::whole(0),
             Target::Export,
         )
         .unwrap()
@@ -546,4 +606,187 @@ fn a_frame_shared_by_another_renderer_can_be_captured() {
     let out = consumer.draw(32, 24);
     assert_eq!(at(&out, 0, 0), [24, 20, 9]);
     assert_eq!(at(&out, 31, 23), [117, 135, 9]);
+}
+
+const PARTS: &str = "layout(push_constant) uniform Push {
+    uint FrameCount; uint CurrentSubFrame; uint TotalSubFrames;
+} params;
+";
+
+/// The header with other values in place of the usual ones.
+fn header_with(values: &str) -> String {
+    let start = HEADER.find("layout(push_constant)").unwrap();
+    let end = start + HEADER[start..].find('\n').unwrap() + 1;
+    format!("{}{values}{}", &HEADER[..start], &HEADER[end..])
+        .replace("#pragma parameter GAIN \"Gain\" 1.0 0.0 2.0 0.1\n", "")
+}
+
+impl Bench {
+    /// Writes and loads a preset with one shader in a folder.
+    fn shader_in(&mut self, folder: &str, text: &str) {
+        std::fs::create_dir_all(self.dir.join(folder)).unwrap();
+        std::fs::write(self.dir.join(folder).join("it.slang"), text).unwrap();
+        let preset = self.dir.join("one.slangp");
+        std::fs::write(
+            &preset,
+            format!("shaders = 1\nshader0 = {folder}/it.slang\n"),
+        )
+        .unwrap();
+        let prepared = PreparedPreset::load(&preset).unwrap();
+        let chain = FilterChain::build(&self.context, &prepared).unwrap();
+        self.renderer.set_chain(chain);
+    }
+
+    fn draw_at(&mut self, moment: Moment, target: Target) -> Pixels {
+        let window = Size::new(4, 4);
+        let drawn = self.renderer.render(window, &self.options, moment, target);
+        let pixels = drawn.unwrap().unwrap().pixels.unwrap();
+        assert_eq!(self.context.validation_errors(), 0);
+        pixels
+    }
+
+    /// The brightness of the first pixel on an HDR screen.
+    fn nits(&mut self) -> [f64; 3] {
+        let pixels = self.draw_at(Moment::whole(0), Target::ReadHdr);
+        let word = u32::from_le_bytes(pixels.data[..4].try_into().unwrap());
+        [0, 10, 20].map(|shift| {
+            let y = (f64::from(word >> shift & 1023) / 1023.0).powf(1.0 / 78.84375);
+            let light = (y - 0.8359375).max(0.0) / (18.8515625 - 18.6875 * y);
+            light.powf(1.0 / 0.1593017578125) * 10000.0
+        })
+    }
+}
+
+#[test]
+fn shaders_learn_which_part_of_a_frame_they_draw() {
+    let Some(mut bench) = Bench::new("parts") else {
+        return;
+    };
+    bench.load(4, 4, |_, _| [0; 3]);
+    let body = "void main() {
+        color = vec4(params.CurrentSubFrame, params.TotalSubFrames, params.FrameCount, 255.0) / 255.0;
+    }";
+    let text = format!("{}{body}", header_with(PARTS));
+    bench.shader_in("subframe-bfi", &text);
+    assert_eq!(bench.renderer.chain().part_use(), PartUse::Needs);
+    let (frame, parts) = (9, 6);
+    for part in 1..=parts {
+        let moment = Moment { frame, part, parts };
+        let pixels = bench.draw_at(moment, Target::Read);
+        assert_eq!(at(&pixels, 1, 1), [part as u8, 6, 9]);
+    }
+    let pixels = bench.draw_at(Moment::whole(3), Target::Read);
+    assert_eq!(at(&pixels, 1, 1), [1, 1, 3]);
+
+    bench.shader_in("elsewhere", &text);
+    assert_eq!(bench.renderer.chain().part_use(), PartUse::Reads);
+    bench.preset(&["void main() { color = texture(Source, uv); }"], "");
+    assert_eq!(bench.renderer.chain().part_use(), PartUse::Ignores);
+}
+
+#[test]
+fn the_parts_of_a_frame_share_their_history() {
+    let Some(mut bench) = Bench::new("parts-history") else {
+        return;
+    };
+    let body = "layout(set = 0, binding = 2) uniform sampler2D OriginalHistory1;
+    void main() { color = vec4(texture(Source, uv).r, texture(OriginalHistory1, uv).r, 0, 1); }";
+    bench.preset(&[body], "");
+    for frame in 1..5 {
+        let shade = frame as u8 * 10;
+        bench.load(4, 4, |_, _| [shade; 3]);
+        for part in 1..=3 {
+            let moment = Moment {
+                frame,
+                part,
+                parts: 3,
+            };
+            let pixels = bench.draw_at(moment, Target::Read);
+            assert_eq!(at(&pixels, 1, 1), [shade, shade - 10, 0], "{moment:?}");
+        }
+    }
+}
+
+#[test]
+fn ordinary_pictures_get_their_brightness_on_hdr_screens() {
+    let Some(mut bench) = Bench::new("hdr-plain") else {
+        return;
+    };
+    let near = |a: f64, b: f64| (a - b).abs() <= b * 0.02 + 0.05;
+    for white in [100.0, 203.0, 1000.0] {
+        bench.options.white = white;
+        bench.load(4, 4, |_, _| [255; 3]);
+        let seen = bench.nits();
+        assert!(
+            seen.iter().all(|n| near(*n, white.into())),
+            "{seen:?} for {white}"
+        );
+        bench.load(4, 4, |_, _| [128; 3]);
+        let expected = f64::from(white) * (128.0_f64 / 255.0).powf(2.2);
+        let seen = bench.nits();
+        assert!(
+            seen.iter().all(|n| near(*n, expected)),
+            "{seen:?} for {expected}"
+        );
+        bench.load(4, 4, |_, _| [0; 3]);
+        assert!(bench.nits().iter().all(|n| *n < 0.01));
+    }
+    assert!(!bench.renderer.chain().wants_hdr());
+}
+
+/// Half of full scale, which is 92.25 cd/m² for HDR screens.
+const HALF: &str = "vec4(vec3(0.5), 1.0)";
+
+#[test]
+fn hdr_shaders_reach_the_screen_unchanged() {
+    let Some(mut bench) = Bench::new("hdr-shaders") else {
+        return;
+    };
+    bench.load(4, 4, |_, _| [0; 3]);
+    let is_half = |nits: [f64; 3]| nits.iter().all(|n| (n - 92.25).abs() < 1.0);
+    let ten_bits = "#pragma format A2B10G10R10_UNORM_PACK32\n";
+
+    // Always HDR. Other screens get what comes closest.
+    let values = "layout(push_constant) uniform Push { float FrameCount; } params;\n";
+    let head = header_with(&format!("{ten_bits}{values}"));
+    bench.shader_in(
+        "always",
+        &format!("{head}void main() {{ color = {HALF}; }}"),
+    );
+    assert!(bench.renderer.chain().wants_hdr());
+    assert!(is_half(bench.nits()));
+    bench.options.white = 92.25;
+    let pixels = bench.draw_at(Moment::whole(0), Target::Read);
+    assert!(at(&pixels, 1, 1).iter().all(|v| *v >= 253));
+    bench.options.white = 200.0;
+
+    // With a switch, which is off as long as the screen is not HDR.
+    let values = "layout(push_constant) uniform Push { float hcrt_hdr; } params;
+#pragma parameter hcrt_hdr \"SDR | HDR\" 1.0 0.0 1.0 1.0\n";
+    let head = header_with(&format!("{ten_bits}{values}"));
+    let body =
+        format!("void main() {{ color = params.hcrt_hdr > 0.0 ? {HALF} : vec4(1, 0, 0, 1); }}");
+    bench.shader_in("switched", &format!("{head}{body}"));
+    assert!(bench.renderer.chain().wants_hdr());
+    assert!(is_half(bench.nits()));
+    let pixels = bench.draw_at(Moment::whole(0), Target::Read);
+    assert_eq!(at(&pixels, 1, 1), [255, 0, 0]);
+    bench.renderer.chain_mut().set_parameter("hcrt_hdr", 0.0);
+    assert!(!bench.renderer.chain().wants_hdr());
+    // Red of BT.709, as bright as white makes it.
+    let [r, g, b] = bench.nits();
+    assert!((r - 125.5).abs() < 2.0 && (g - 13.8).abs() < 1.0 && (b - 3.3).abs() < 0.5);
+
+    // It asks what the screen can do.
+    let values =
+        "layout(push_constant) uniform Push { uint HDRMode; float BrightnessNits; } params;\n";
+    let head = header_with(&format!("#pragma format R16G16B16A16_SFLOAT\n{values}"));
+    let body = format!(
+        "void main() {{ color = params.HDRMode == 1u ? {HALF} : vec4(params.BrightnessNits / 255.0); }}"
+    );
+    bench.shader_in("told", &format!("{head}{body}"));
+    assert!(bench.renderer.chain().wants_hdr());
+    assert!(is_half(bench.nits()));
+    let pixels = bench.draw_at(Moment::whole(0), Target::Read);
+    assert_eq!(at(&pixels, 1, 1), [200; 3]);
 }

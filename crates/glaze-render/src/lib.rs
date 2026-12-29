@@ -11,6 +11,7 @@
 mod chain;
 mod context;
 mod geometry;
+mod measure;
 mod output;
 mod present;
 mod renderer;
@@ -19,10 +20,11 @@ mod source;
 mod stages;
 mod uniforms;
 
-pub use chain::{FilterChain, PreparedPreset, missing_textures};
+pub use chain::{FilterChain, HdrUse, Moment, PartUse, PreparedPreset, missing_textures};
 pub use context::{Context, ContextOptions, GpuInfo};
 pub use geometry::{Aspect, Crop, DisplayOptions, Geometry, Rect, Size, Zoom};
+pub use measure::{Changes, Lattice, Side, Steps, Tracker};
 pub use output::{DmabufPlane, ExportedImage, FormatModifier, OutputFrame};
-pub use present::Presenter;
-pub use renderer::{Pixels, Rendered, Renderer, Target};
+pub use present::{Presenter, Window};
+pub use renderer::{MOST_WAITING, Pixels, Rendered, Renderer, Target};
 pub use source::{DmabufFrame, DmabufInputPlane, PixelFormat, PixelFrame, SourceFrame};

@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use glaze_render::{
-    Context, ContextOptions, DisplayOptions, FilterChain, PixelFormat, PixelFrame, PreparedPreset,
-    Renderer, Size, SourceFrame, Target,
+    Context, ContextOptions, DisplayOptions, FilterChain, Moment, PartUse, PixelFormat, PixelFrame,
+    PreparedPreset, Renderer, Size, SourceFrame, Target,
 };
 
 const WORKERS: usize = 8;
@@ -83,22 +83,31 @@ fn draw(
 ) -> anyhow::Result<bool> {
     let prepared = PreparedPreset::load(path)?;
     renderer.set_chain(FilterChain::build(context, &prepared)?);
+    let hdr = renderer.chain().wants_hdr();
+    let parts = match renderer.chain().part_use() {
+        PartUse::Needs => 2,
+        _ => 1,
+    };
+    let (window, options) = (Size::new(640, 480), DisplayOptions::default());
     let mut lit = false;
     // Some presets open with an animation on black, so also look later on.
     for frame in [0, 1, 2, 3, 3000, 3001, 3002, 3003] {
-        let drawn = renderer.render(
-            Size::new(640, 480),
-            &DisplayOptions::default(),
-            frame,
-            Target::Read,
-        )?;
-        let pixels = drawn.and_then(|d| d.pixels).expect("nothing was drawn");
-        lit |= pixels
-            .data
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .any(|p| p[..3].iter().any(|&c| c > 24));
+        for part in 1..=parts {
+            let moment = Moment { frame, part, parts };
+            let mut draw = |target| {
+                let drawn = renderer.render(window, &options, moment, target)?;
+                let pixels = drawn.and_then(|d| d.pixels).expect("nothing was drawn");
+                anyhow::Ok(pixels.data)
+            };
+            lit |= draw(Target::Read)?
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[..3].iter().any(|&c| c > 24));
+            if hdr {
+                draw(Target::ReadHdr)?;
+            }
+        }
     }
     Ok(lit)
 }

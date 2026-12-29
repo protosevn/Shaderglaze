@@ -78,6 +78,12 @@ pub enum Task {
     },
     /// List the GPUs that can be used
     Gpus,
+    /// Run a program and tell the handles of its windows
+    #[command(hide = true)]
+    Between {
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Default, ValueEnum)]
@@ -104,9 +110,12 @@ pub struct RenderArgs {
     /// Size of the result. By default that of the input
     #[arg(long, value_name = "WIDTHxHEIGHT", value_parser = parse_size)]
     size: Option<Size>,
-    /// Pixels of the input per original pixel
-    #[arg(long, value_name = "FACTOR")]
-    pixel_size: Option<f32>,
+    /// Pixels of the input per original pixel, or `auto` to find out
+    #[arg(long, value_name = "FACTOR", value_parser = parse_pixel_size)]
+    pixel_size: Option<PixelSize>,
+    /// Lines of the original picture, if its pixels are not as tall as wide
+    #[arg(long, value_name = "NUMBER", value_parser = clap::value_parser!(u32).range(1..))]
+    lines: Option<u32>,
     /// Height of a pixel compared to its width, such as 1.2
     #[arg(long, value_name = "RATIO")]
     aspect: Option<f32>,
@@ -128,6 +137,22 @@ fn parse_size(text: &str) -> Result<Size, String> {
     match parsed {
         Some(size) if !size.is_empty() => Ok(size),
         _ => Err("expected something like 1920x1080".into()),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PixelSize {
+    Automatic,
+    Fixed(f32),
+}
+
+fn parse_pixel_size(text: &str) -> Result<PixelSize, String> {
+    if text.eq_ignore_ascii_case("auto") {
+        return Ok(PixelSize::Automatic);
+    }
+    match text.parse() {
+        Ok(size) if f32::is_finite(size) && size >= 1.0 => Ok(PixelSize::Fixed(size)),
+        _ => Err("expected `auto`, or a number that is 1 or more".into()),
     }
 }
 
@@ -159,6 +184,7 @@ pub fn kind_of(path: &Path) -> FileKind {
 
 pub fn run(task: Task, library: &Library) -> Result<()> {
     match task {
+        Task::Between { .. } => unreachable!("it is run before anything else"),
         Task::Render(args) => render(args, library),
         Task::Check { shaders } => check(&shaders, library),
         Task::List { query, show } => {
@@ -221,11 +247,17 @@ fn render(args: RenderArgs, library: &Library) -> Result<()> {
         (None, None) => None,
     };
     let display: &mut DisplayOptions = &mut profile.display;
-    if let Some(size) = args.pixel_size {
-        if !(size.is_finite() && size >= 1.0) {
-            bail!("the pixel size has to be 1 or more");
+    if let Some(lines) = args.lines {
+        display.lines = Some(lines);
+        display.automatic = false;
+    }
+    match args.pixel_size {
+        Some(PixelSize::Automatic) => display.automatic = true,
+        Some(PixelSize::Fixed(size)) => {
+            display.pixel_size = size;
+            display.automatic = false;
         }
-        display.pixel_size = size;
+        None => {}
     }
     if let Some(ratio) = args.aspect {
         if !(ratio.is_finite() && ratio > 0.0) {
@@ -312,6 +344,9 @@ mod tests {
         assert!(parse_size("640").is_err() && parse_size("0x5").is_err());
         assert_eq!(parse_parameter("A=1.5"), Ok(("A".into(), 1.5)));
         assert!(parse_parameter("A").is_err());
+        assert_eq!(parse_pixel_size("auto"), Ok(PixelSize::Automatic));
+        assert_eq!(parse_pixel_size("4.5"), Ok(PixelSize::Fixed(4.5)));
+        assert!(parse_pixel_size("0.5").is_err() && parse_pixel_size("nan").is_err());
     }
 
     #[test]
