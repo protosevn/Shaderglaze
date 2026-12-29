@@ -818,7 +818,7 @@ dependencies = [
 
 [[package]]
 name = "glaze-capture"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -834,7 +834,7 @@ dependencies = [
 
 [[package]]
 name = "glaze-render"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "ash",
@@ -849,7 +849,7 @@ dependencies = [
 
 [[package]]
 name = "glaze-shader"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "directories",
@@ -1789,7 +1789,7 @@ dependencies = [
 
 [[package]]
 name = "shaderglaze"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "ashpd",
